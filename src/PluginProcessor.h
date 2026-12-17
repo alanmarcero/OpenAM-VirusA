@@ -158,7 +158,7 @@ public:
     void mutateCurrentPatch(float amount01);
     void copyPatchToClipboard();
     bool pastePatchFromClipboard();
-    bool exportPatchPackZip(const juce::File& destZip);
+    bool exportPatchPackZip(const juce::File& destZip, const juce::String& bankId = {});
     bool createUserPatchBank(const juce::String& name);
     bool renameUserPatchBank(const juce::String& bankId, const juce::String& newName);
     bool duplicateUserPatchBank(const juce::String& bankId);

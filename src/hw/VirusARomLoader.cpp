@@ -840,7 +840,7 @@ std::string currentWorkDir() {
 #endif
 }
 
-// Portable directory listing avoiding std::filesystem so macOS 10.13 deployment builds cleanly.
+// Portable directory listing without std::filesystem.
 std::vector<std::string> listRegularFilesInDir(const std::string& dir) {
     std::vector<std::string> out;
 #if defined(_WIN32)

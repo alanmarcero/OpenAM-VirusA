@@ -855,13 +855,18 @@ void OpenVirusAEditor::promptExportSysex() {
 }
 
 void OpenVirusAEditor::promptExportZip() {
+    const auto selBank = (browserOverlay_ != nullptr) ? browserOverlay_->selectedBankId() : juce::String();
+    const juce::String safeLeaf = selBank.startsWith("user_")
+        ? juce::File::createLegalFileName(selBank.substring(5)).trim()
+        : juce::String();
+    const juce::String defaultName = safeLeaf.isNotEmpty() ? (safeLeaf + ".zip") : "virusa-bank.zip";
     activeChooser_ = std::make_unique<juce::FileChooser>(
         "Export Access Virus A Patch Bank (.zip)",
-        juce::File::getSpecialLocation(juce::File::userDocumentsDirectory).getChildFile("virusa-bank.zip"),
+        juce::File::getSpecialLocation(juce::File::userDocumentsDirectory).getChildFile(defaultName),
         "*.zip");
     auto safe = juce::Component::SafePointer<OpenVirusAEditor>(this);
     activeChooser_->launchAsync(juce::FileBrowserComponent::saveMode | juce::FileBrowserComponent::canSelectFiles,
-                                [safe](const juce::FileChooser& fc) {
+                                [safe, selBank](const juce::FileChooser& fc) {
                                     if (safe == nullptr)
                                         return;
                                     auto f = fc.getResult();
@@ -869,7 +874,7 @@ void OpenVirusAEditor::promptExportZip() {
                                         return;
                                     if (!f.hasFileExtension(".zip"))
                                         f = f.withFileExtension(".zip");
-                                    (void)safe->proc_.exportPatchPackZip(f);
+                                    (void)safe->proc_.exportPatchPackZip(f, selBank);
                                 });
 }
 
