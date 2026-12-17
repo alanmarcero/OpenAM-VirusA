@@ -7,6 +7,7 @@ set -euo pipefail
 
 here="$(cd "$(dirname "$0")" && pwd)"
 root="$(cd "$here/../.." && pwd)"
+[ "$#" -ge 2 ] || { echo "usage: $0 <folder with the bundles> <output .pkg> [version]" >&2; exit 1; }
 src="$1"
 out="$2"
 version="${3:-}"
@@ -99,11 +100,9 @@ cat > "$work/resources/conclusion.html" <<EOF
 </body></html>
 EOF
 
-license=""
-if [ -f "$root/LICENSE" ]; then
-    cat "$root/LICENSE" "$root"/fonts/OFL-*.txt > "$work/resources/LICENSE.txt"
-    license='    <license file="LICENSE.txt" mime-type="text/plain"/>'
-fi
+ofl_files=("$root/fonts"/OFL-*.txt)
+[ "${#ofl_files[@]}" -gt 0 ] || { echo "no OFL-*.txt files in $root/fonts" >&2; exit 1; }
+cat "$root/LICENSE" "$root/roms/README.md" "${ofl_files[@]}" > "$work/resources/LICENSE.txt"
 
 cat > "$work/distribution.xml" <<EOF
 <?xml version="1.0" encoding="utf-8"?>
@@ -111,7 +110,7 @@ cat > "$work/distribution.xml" <<EOF
     <title>$product $version</title>
     <organization>com.alanmarcero</organization>
     <welcome file="welcome.html" mime-type="text/html"/>
-$license
+    <license file="LICENSE.txt" mime-type="text/plain"/>
     <conclusion file="conclusion.html" mime-type="text/html"/>
     <options customize="allow" require-scripts="false" hostArchitectures="arm64,x86_64"/>
     <domains enable_anywhere="false" enable_currentUserHome="true" enable_localSystem="true"/>

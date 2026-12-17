@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 
 namespace virusa::ui {
 
@@ -26,11 +27,6 @@ void drawInvertedTextPill(juce::Graphics& g, juce::Rectangle<float> r, const juc
     g.setColour(fg);
     g.setFont(font);
     g.drawText(text, r.toNearestInt(), juce::Justification::centred, false);
-}
-
-bool isTextEditorFocused() noexcept {
-    auto* focused = juce::Component::getCurrentlyFocusedComponent();
-    return dynamic_cast<juce::TextEditor*>(focused) != nullptr;
 }
 
 } // namespace
@@ -83,6 +79,8 @@ void showParamContextMenu(OpenVirusAProcessor& proc, VirusALook& look,
 
 VirusAPanel::VirusAPanel(OpenVirusAProcessor& proc, VirusALook& look)
     : proc_(proc), look_(look) {
+    setTitle("Virus A Control Panel");
+    setDescription("Hardware front panel with 32 knobs, 27 switches, 2x16 LCD, pitch and mod wheels, and 49-key keyboard");
     setWantsKeyboardFocus(true);
     initLayout();
     snap_ = proc_.getUiSnapshot();
@@ -579,6 +577,8 @@ void VirusAPanel::drawLedLabels(juce::Graphics& g) const {
 }
 
 void VirusAPanel::paint(juce::Graphics& g) {
+    if (getWidth() <= 0 || getHeight() <= 0)
+        return;
     // Cache static artwork strictly by physical pixel scale factor (never multiply by getTransform()).
     const float physScale = g.getInternalContext().getPhysicalPixelScaleFactor();
     ensureBackdropCache(physScale);
@@ -882,10 +882,12 @@ void VirusAPanel::mouseUp(const juce::MouseEvent&) {
             proc_.uiAftertouch(0.0f);
         }
     }
+    const bool hadDrag = (dragKind_ != DragKind::None);
     dragKind_ = DragKind::None;
     activeIndex_ = -1;
     menuSuppressedDrag_ = false;
-    repaint();
+    if (hadDrag)
+        repaint();
 }
 
 void VirusAPanel::mouseDoubleClick(const juce::MouseEvent& e) {
@@ -954,39 +956,60 @@ void VirusAPanel::syncQwertyKeys(const std::function<bool(int)>& isKeyDown, cons
     }
 }
 
+bool VirusAPanel::hasActiveKeyboardFocus() const {
+    if (hasKeyboardFocus(true))
+        return true;
+    const auto* parent = getParentComponent();
+    return parent != nullptr && parent->hasKeyboardFocus(false);
+}
+
 void VirusAPanel::pollLiveQwerty() {
-    if (!hasKeyboardFocus(true))
+    if (!hasActiveKeyboardFocus()) {
+        if (std::any_of(qwertyHeld_.begin(), qwertyHeld_.end(), [](bool v) { return v; }))
+            releaseAllPerformanceInputs();
         return;
+    }
     syncQwertyKeys([](int code) { return juce::KeyPress::isKeyCurrentlyDown(code); },
                    juce::ModifierKeys::getCurrentModifiersRealtime());
 }
 
 void VirusAPanel::releaseAllPerformanceInputs() {
+    bool changed = false;
     for (size_t i = 0; i < kQwertyMap.size(); ++i) {
         if (qwertyHeld_[i]) {
             qwertyHeld_[i] = false;
             proc_.uiNoteOff(kQwertyMap[i].midiNote);
+            changed = true;
         }
     }
     if (activeMouseNote_ >= 0) {
         proc_.uiNoteOff(activeMouseNote_);
         activeMouseNote_ = -1;
+        changed = true;
     }
     if (lastAftertouch_ > 0.0f) {
         lastAftertouch_ = 0.0f;
         proc_.uiAftertouch(0.0f);
     }
-    if (dragKind_ == DragKind::Knob && activeIndex_ >= 0)
+    if (dragKind_ == DragKind::Knob && activeIndex_ >= 0) {
         proc_.uiEndParamGesture(params::kPanelKnobs[static_cast<size_t>(activeIndex_)].id);
+        changed = true;
+    }
     if (dragKind_ == DragKind::Switch && activeIndex_ >= 0) {
         localSwitchDown_[static_cast<size_t>(activeIndex_)] = false;
         proc_.uiSetSwitch(switches_[static_cast<size_t>(activeIndex_)].hwSwitch, false);
+        changed = true;
     }
-    if (dragKind_ == DragKind::PitchWheel || std::abs(proc_.pitchBendNow.load(std::memory_order_relaxed)) > 1e-4f)
+    if (dragKind_ == DragKind::PitchWheel || std::abs(proc_.pitchBendNow.load(std::memory_order_relaxed)) > 1e-4f) {
         proc_.uiPitchWheel14(8192);
+        changed = true;
+    }
+    if (dragKind_ != DragKind::None)
+        changed = true;
     dragKind_ = DragKind::None;
     activeIndex_ = -1;
-    repaint();
+    if (changed)
+        repaint();
 }
 
 bool VirusAPanel::keyPressed(const juce::KeyPress& key) {
@@ -995,8 +1018,14 @@ bool VirusAPanel::keyPressed(const juce::KeyPress& key) {
         proc_.uiPanic();
         return true;
     }
+    const auto mods = key.getModifiers();
+    if (!qwertyEnabled_ || isTextEditorFocused() ||
+        mods.isCommandDown() || mods.isCtrlDown() || mods.isAltDown()) {
+        return false;
+    }
     pollLiveQwerty();
-    const int ch = juce::CharacterFunctions::toUpperCase(static_cast<juce::juce_wchar>(key.getKeyCode()));
+    const int rawCode = key.getKeyCode();
+    const int ch = (rawCode >= 'a' && rawCode <= 'z') ? (rawCode - ('a' - 'A')) : rawCode;
     for (const auto& b : kQwertyMap) {
         if (b.keyCode == ch)
             return true;
@@ -1011,6 +1040,38 @@ bool VirusAPanel::keyStateChanged(bool) {
 
 void VirusAPanel::focusLost(FocusChangeType) {
     releaseAllPerformanceInputs();
+}
+
+juce::String VirusAPanel::getTooltip() {
+    if (hoverKnob_ >= 0 && hoverKnob_ < static_cast<int>(params::kPanelKnobs.size())) {
+        const auto& kd = params::kPanelKnobs[static_cast<size_t>(hoverKnob_)];
+        if (auto* p = proc_.apvts().getParameter(kd.id))
+            return juce::String(kd.name) + ": " + p->getCurrentValueAsText();
+        return kd.name;
+    }
+    if (hoverSwitch_ >= 0 && hoverSwitch_ < static_cast<int>(switches_.size())) {
+        const auto& sw = switches_[static_cast<size_t>(hoverSwitch_)];
+        if (sw.hwSwitch == hw::kSwTransposeDown) return "Transpose Down";
+        if (sw.hwSwitch == hw::kSwTransposeUp) return "Transpose Up";
+        if (sw.hwSwitch == hw::kSwParamPrev) return "Parameter Previous";
+        if (sw.hwSwitch == hw::kSwParamNext) return "Parameter Next";
+        if (sw.hwSwitch == hw::kSwValueDown) return "Value Down";
+        if (sw.hwSwitch == hw::kSwValueUp) return "Value Up";
+        if (sw.hwSwitch == hw::kSwFilt1Select) return "Filter 1 Select";
+        if (sw.hwSwitch == hw::kSwFilt2Select) return "Filter 2 Select";
+        if (sw.hwSwitch == hw::kSwSaturation) return "Saturation";
+        juce::String label(sw.labelLine1);
+        if (sw.labelLine2[0] != '\0')
+            label << " " << sw.labelLine2;
+        return label;
+    }
+    if (hoverPitch_)
+        return "Pitch Wheel (drag; double-click to center)";
+    if (hoverMod_)
+        return "Mod Wheel (drag or scroll; double-click to reset)";
+    if (hoverDemo_)
+        return "Play built-in OS 2.80 Demo Song";
+    return {};
 }
 
 juce::StringArray VirusAPanel::verifyUiInvariants() const {

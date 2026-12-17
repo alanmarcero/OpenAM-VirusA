@@ -97,10 +97,34 @@ inline bool isAccReg(uint8_t reg, int accIdx) {
            reg == Dsp56303::REG_B1 || reg == Dsp56303::REG_B2;
 }
 
+#if defined(__GNUC__) || defined(__clang__)
+inline __attribute__((always_inline)) uint32_t calcModuloAddr(uint32_t cur, uint32_t mVal, int32_t delta) noexcept {
+    const uint32_t p2 = 1u << (32 - __builtin_clz(mVal));
+#else
+inline uint32_t calcModuloAddr(uint32_t cur, uint32_t mVal, int32_t delta) noexcept {
+    uint32_t p2 = 1u;
+    while (p2 <= mVal) p2 <<= 1;
+#endif
+    // Motorola DSP56300FM Section 5.4.2: if |N| is a multiple of P2 (2^k >= M+1),
+    // modulo arithmetic steps linearly to the next P2-aligned buffer without wrapping.
+    const uint32_t uDelta = static_cast<uint32_t>(delta);
+    const uint32_t absDelta = (delta < 0) ? (0u - uDelta) : uDelta;
+    if (absDelta != 0 && (absDelta & (p2 - 1u)) == 0)
+        return (cur + uDelta) & Dsp56303::kMask24;
+    const uint32_t base = cur & ~(p2 - 1u);
+    const int32_t lo = static_cast<int32_t>(base);
+    const int32_t hi = static_cast<int32_t>(base + mVal);
+    const int32_t span = static_cast<int32_t>(mVal + 1u);
+    int32_t next = static_cast<int32_t>(cur) + delta;
+    if (next > hi) next -= span;
+    if (next < lo) next += span;
+    return static_cast<uint32_t>(next) & Dsp56303::kMask24;
+}
+
 inline bool isLongInterruptOp(uint32_t op) {
     // JSR xxx (0x0D0xxx), JScc xxx (0x0Fxxxx), JSR ea (0x0BC080), JScc ea (0x0BC0A0),
     // BSR xxx (0x050800), BScc xxx (0x050000), BSR xxxx (0x0D1080), BScc xxxx (0x0D1000),
-    // BSR Rn (0x0D1880), BScc Rn (0x0D1800), JSCLR/JSSET, BSCLR/BSSET.
+    // BSR Rn (0x0D1880), BScc Rn (0x0D1800), JSCLR/JSSET (qq/pp/ea/aa/reg), BSCLR/BSSET.
     if ((op & 0xFFF000u) == 0x0D0000u) return true;
     if ((op & 0xFF0000u) == 0x0F0000u) return true;
     if ((op & 0xFFC0FFu) == 0x0BC080u) return true;
@@ -111,9 +135,13 @@ inline bool isLongInterruptOp(uint32_t op) {
     if ((op & 0xFFFFF0u) == 0x0D1000u) return true;
     if ((op & 0xFFF8FFu) == 0x0D1880u) return true;
     if ((op & 0xFFF8F0u) == 0x0D1800u) return true;
-    if ((op & 0xFF0080u) == 0x0B0080u) return true;
+    if ((op & 0xFFC080u) == 0x01C080u) return true;
+    if ((op & 0xFFC080u) == 0x048080u) return true;
+    if ((op & 0xFFC080u) == 0x0B8080u || (op & 0xFFC080u) == 0x0B0080u ||
+        ((op & 0xFFC080u) == 0x0B4080u && (op & 0xFFF880u) != 0x0B7080u)) return true;
     if ((op & 0xFFC0C0u) == 0x0BC000u) return true;
-    if ((op & 0xFF8000u) == 0x0D8000u) return true;
+    if ((op & 0xFFC000u) == 0x0D8000u || (op & 0xFFC080u) == 0x0DC000u ||
+        (op & 0xFFC0C0u) == 0x0DC080u) return true;
     return false;
 }
 
@@ -199,6 +227,7 @@ void Dsp56303::resetPeripherals() {
     tplr = 0;
     tpcr = 0;
     timerHalfTick = 0;
+    timerRegWritten_ = false;
     iprc = 0;
     iprp = 0;
     hi08.hcr = 0;
@@ -343,12 +372,6 @@ void Dsp56303::hostWrite8(uint8_t regOffset, uint8_t val) {
 // ESSI0 Audio Slot Clocking & Triple Timer
 // -----------------------------------------------------------------------------
 void Dsp56303::clockEssi0Slot(bool isLeft, int32_t extInSample) {
-    const int ch = isLeft ? 0 : 1;
-    // Capture outputs written during the previous slot.
-    essi0.out1[ch] = signExt24(essi0.tx0);
-    essi0.out2[ch] = signExt24(essi0.tx1);
-    essi0.out3[ch] = signExt24(essi0.tx2);
-
     essi0.tfs = isLeft;
     essi0.rfs = isLeft;
     essi0.isLastSlot = !isLeft;
@@ -368,6 +391,13 @@ void Dsp56303::clockEssi0Slot(bool isLeft, int32_t extInSample) {
     }
     if (!isLeft)
         ++essi0FrameCount;
+}
+
+void Dsp56303::captureEssi0Tx(bool isLeft) {
+    const int ch = isLeft ? 0 : 1;
+    essi0.out1[ch] = signExt24(essi0.tx0);
+    essi0.out2[ch] = signExt24(essi0.tx1);
+    essi0.out3[ch] = signExt24(essi0.tx2);
 }
 
 uint32_t Dsp56303::cyclesToNextTimerEvent() const {
@@ -391,16 +421,16 @@ uint32_t Dsp56303::cyclesToNextTimerEvent() const {
         return 0x01000000u;
     // If timerHalfTick is currently even, next increment advances timerHalfTick to odd (no tick),
     // so first tick occurs in 2 DSP cycles; if odd, first tick occurs in 1 DSP cycle.
-    const uint32_t firstOffset = ((timerHalfTick & 1u) == 0) ? 2u : 1u;
+    const uint32_t firstOffset = ((timerHalfTick & 1ULL) == 0) ? 2u : 1u;
     return firstOffset + (minTicks - 1u) * 2u;
 }
 
 void Dsp56303::advanceTimersBy(uint32_t dspCycles) {
     if (dspCycles == 0)
         return;
-    const uint32_t prevHalf = timerHalfTick;
-    timerHalfTick += dspCycles;
-    const uint32_t ticks = (timerHalfTick >> 1) - (prevHalf >> 1);
+    const uint64_t prevHalf = timerHalfTick;
+    timerHalfTick += uint64_t(dspCycles);
+    const uint32_t ticks = static_cast<uint32_t>((timerHalfTick >> 1) - (prevHalf >> 1));
     if (ticks == 0)
         return;
 
@@ -461,54 +491,64 @@ void Dsp56303::dispatchInterruptVector(uint32_t vecOffset, uint32_t ipl) {
     ++irqServicedCount;
     const uint32_t vecAddr = (vba + vecOffset) & kMask24;
     const uint32_t w0 = readP(vecAddr);
-    const uint32_t w1 = readP(vecAddr + 1);
+    const uint32_t w1 = readP((vecAddr + 1u) & kMask24);
+    const uint32_t savedPc = pc;
+    const uint32_t savedSr = sr;
+    const uint32_t nextMask = std::min<uint32_t>(3u, ipl + 1u);
 
-    if (isLongInterruptOp(w0)) {
-        // Long interrupt: execute the JSR/BSR vector at vecAddr so it pushes current PC/SR,
-        // then raise interrupt mask to (ipl + 1).
-        const uint32_t savedPc = pc;
-        const uint32_t savedSr = sr;
-        const uint32_t nextMask = std::min<uint32_t>(3u, ipl + 1u);
+    // Motorola DSP56300FM Sec 6.3.1: long interrupt entry pushes PC/SR,
+    // clears LF(15), DM(14), T(13), S1(11), S0(10), FV(16), and raises I1:I0.
+    constexpr uint32_t kLongIrqClearMask = 0x01EF00u;
 
-        // Motorola DSP56300FM Sec 6.3.1: long interrupt entry pushes PC/SR,
-        // clears LF(15), DM(14), T(13), S1(11), S0(10), FV(16), and raises I1:I0.
-        constexpr uint32_t kLongIrqClearMask = 0x01EF00u;
+    auto dispatchLongCall = [&](uint32_t callOp, uint32_t nextPc) -> bool {
+        if ((callOp & 0xFFF000u) == 0x0D0000u) {
+            pushStack(savedPc, savedSr);
+            sr = (sr & ~kLongIrqClearMask) | (nextMask << 8);
+            pc = callOp & 0xFFFu;
+            return true;
+        }
+        const uint8_t oldSp = sp;
+        pc = nextPc;
+        execInstruction(callOp);
+        if (sp != oldSp) {
+            stackH[(sp - 1) & 15] = savedPc & kMask24;
+            stackL[(sp - 1) & 15] = savedSr & kMask24;
+            sr = (sr & ~kLongIrqClearMask) | (nextMask << 8);
+            return true;
+        }
+        return false;
+    };
 
-        // Most common fast path: JSR >xxxx (0x0BF080 target) or JSR xxx (0x0D0xxx).
+    const uint32_t afterW0 = (vecAddr + 1u) & kMask24;
+    const bool w0IsLong = isLongInterruptOp(w0);
+    if (w0IsLong) {
+        // Most common fast path: JSR >xxxx (0x0BF080 target).
         if (w0 == 0x0BF080u) {
             pushStack(savedPc, savedSr);
             sr = (sr & ~kLongIrqClearMask) | (nextMask << 8);
             pc = w1 & kMask24;
             return;
         }
-        if ((w0 & 0xFFF000u) == 0x0D0000u) {
-            pushStack(savedPc, savedSr);
-            sr = (sr & ~kLongIrqClearMask) | (nextMask << 8);
-            pc = w0 & 0xFFFu;
+        if (dispatchLongCall(w0, afterW0))
             return;
-        }
-        // Generic call instruction in interrupt vector.
-        const uint32_t oldSp = sp;
-        pc = (vecAddr + 1) & kMask24;
+    }
+    if (!w0IsLong) {
+        // Fast interrupt: execute first word without touching PC, SR, or stack.
+        pc = afterW0;
         execInstruction(w0);
-        if (sp != oldSp) {
-            stackH[(sp - 1) & 15] = savedPc & kMask24;
-            stackL[(sp - 1) & 15] = savedSr & kMask24;
-            sr = (sr & ~kLongIrqClearMask) | (nextMask << 8);
-            return;
-        }
-        pc = savedPc;
-        return;
     }
 
-    // Fast interrupt: execute 2-word vector without touching PC, SR, or stack.
-    const uint32_t savedPc = pc;
-    pc = (vecAddr + 1) & kMask24;
-    execInstruction(w0);
-    if (pc == ((vecAddr + 1) & kMask24)) {
-        pc = (vecAddr + 2) & kMask24;
-        if (w1 != 0)
-            execInstruction(w1);
+    // Execute second word if w0 was a single-word non-taken call or fast interrupt op.
+    if (pc == afterW0 && w1 != 0) {
+        const uint32_t afterW1 = (vecAddr + 2u) & kMask24;
+        if (isLongInterruptOp(w1)) {
+            if (dispatchLongCall(w1, afterW1))
+                return;
+            pc = savedPc;
+            return;
+        }
+        pc = afterW1;
+        execInstruction(w1);
     }
     pc = savedPc;
 }
@@ -662,9 +702,10 @@ VA_COLD_ABI void Dsp56303::writePeriph(uint32_t addr, uint32_t val) {
     val &= kMask24;
 
     // Triple Timer ($FFFF82..$FFFF8F)
-    if (addr == 0xFFFF82u) { tpcr = val; return; }
-    if (addr == 0xFFFF83u) { tplr = val; return; }
+    if (addr == 0xFFFF82u) { tpcr = val; timerRegWritten_ = true; return; }
+    if (addr == 0xFFFF83u) { tplr = val; timerRegWritten_ = true; return; }
     if (addr >= 0xFFFF84u && addr <= 0xFFFF8Fu) {
+        timerRegWritten_ = true;
         const int idx = 2 - static_cast<int>((addr - 0xFFFF84u) >> 2);
         const uint32_t off = (addr - 0xFFFF84u) & 3u;
         auto& t = timers[static_cast<size_t>(idx)];
@@ -676,6 +717,10 @@ VA_COLD_ABI void Dsp56303::writePeriph(uint32_t addr, uint32_t val) {
         uint32_t status = t.tcsr & 0x300000u;
         status &= ~(val & 0x300000u);
         t.tcsr = (val & ~0x300000u) | status;
+        if ((t.tcsr & (1u << 20)) == 0 || (t.tcsr & (1u << 2)) == 0)
+            t.cmpIrqPending = false;
+        if ((t.tcsr & (1u << 21)) == 0 || (t.tcsr & (1u << 1)) == 0)
+            t.ovfIrqPending = false;
         if (!wasEnabled && (t.tcsr & 0x01u))
             t.tcr = t.tlr;
         return;
@@ -723,7 +768,7 @@ VA_COLD_ABI void Dsp56303::writePeriph(uint32_t addr, uint32_t val) {
 // -----------------------------------------------------------------------------
 uint32_t Dsp56303::readAccLimited(int64_t acc) {
     if (sr & SR_S1)
-        acc <<= 1;
+        acc = shl64(acc, 1u);
     if ((sr & SR_S1) == 0 && (sr & SR_S0))
         acc >>= 1;
     const int64_t ext = acc >> 47;
@@ -789,8 +834,8 @@ VA_COLD_ABI void Dsp56303::writeReg(uint8_t idx, uint32_t val) {
         case REG_B2: b = signExt56((b & 0x0000FFFFFFFFFFFFLL) | (int64_t(val & 0xFFu) << 48)); return;
         case REG_A1: a = signExt56((a & ~0x0000FFFFFF000000LL) | (int64_t(val) << 24)); return;
         case REG_B1: b = signExt56((b & ~0x0000FFFFFF000000LL) | (int64_t(val) << 24)); return;
-        case REG_A:  a = int64_t(signExt24(val)) << 24; return;
-        case REG_B:  b = int64_t(signExt24(val)) << 24; return;
+        case REG_A:  a = signExt24To56(val); return;
+        case REG_B:  b = signExt24To56(val); return;
         case REG_R0: case REG_R1: case REG_R2: case REG_R3:
         case REG_R4: case REG_R5: case REG_R6: case REG_R7:
             r[idx - REG_R0] = val; return;
@@ -823,10 +868,11 @@ void Dsp56303::updateCcrFromAcc(int64_t res56, bool updateC, bool carry, bool up
     if (res56 == 0) sr |= SR_Z;
     if (res56 < 0)  sr |= SR_N;
     int64_t v = res56;
-    if ((sr & (SR_S0 | SR_S1)) != 0) v = (sr & SR_S1) ? (v << 1) : (v >> 1);
+    if ((sr & (SR_S0 | SR_S1)) != 0) v = (sr & SR_S1) ? shl64(v, 1u) : (v >> 1);
     const int64_t ext = v >> 47;
     if (ext != 0 && ext != -1) sr |= SR_E;
-    if (((v ^ (v << 1)) & (1LL << 47)) == 0) sr |= SR_U;
+    const uint64_t uv = static_cast<uint64_t>(v);
+    if (((uv ^ (uv << 1)) & (1ULL << 47)) == 0) sr |= SR_U;
     if (updateV && overflow) sr |= (SR_V | SR_L);
     if (updateC && carry) sr |= SR_C;
 }
@@ -862,8 +908,8 @@ bool Dsp56303::evalCond(uint8_t cc) const {
 void Dsp56303::updateAddrReg(uint8_t regIdx, int32_t delta) {
     const uint32_t mod = m[regIdx] & kMask24;
     const uint32_t cur = r[regIdx] & kMask24;
-    if (mod == 0xFFFFFFu || mod == 0x00FFFFu) {
-        r[regIdx] = static_cast<uint32_t>(cur + delta) & kMask24;
+    if (mod == 0xFFFFFFu) {
+        r[regIdx] = (cur + static_cast<uint32_t>(delta)) & kMask24;
         return;
     }
     if (mod == 0) {
@@ -881,24 +927,17 @@ void Dsp56303::updateAddrReg(uint8_t regIdx, int32_t delta) {
         r[regIdx] = (cur & 0xFF0000u) | out;
         return;
     }
-    const uint32_t mVal = mod & 0x7FFFu;
-    uint32_t p2 = 1;
-    while (p2 <= mVal) p2 <<= 1;
-    // Motorola DSP56300FM Section 5.4.2: if |N| is a multiple of P2 (2^k >= M+1),
-    // modulo arithmetic steps linearly to the next P2-aligned buffer without wrapping.
-    const uint32_t absDelta = static_cast<uint32_t>((delta < 0) ? -delta : delta);
-    if (absDelta != 0 && (absDelta & (p2 - 1u)) == 0) {
-        r[regIdx] = static_cast<uint32_t>(cur + delta) & kMask24;
+    if (mod < 0x800000u) {
+        r[regIdx] = calcModuloAddr(cur, mod, delta);
         return;
     }
-    const uint32_t base = cur & ~(p2 - 1u);
-    const int32_t lo = static_cast<int32_t>(base);
-    const int32_t hi = static_cast<int32_t>(base + mVal);
-    const int32_t span = static_cast<int32_t>(mVal + 1u);
-    int32_t next = static_cast<int32_t>(cur) + delta;
-    if (next > hi) next -= span;
-    if (next < lo) next += span;
-    r[regIdx] = static_cast<uint32_t>(next) & kMask24;
+    // Multiple wrap-around modulo 2^k (DSP56300FM Table 5-2: M = 0x800000 | (2^k - 1)).
+    const uint32_t mask = mod & 0x7FFFFFu;
+    if (mask != 0 && (mask & (mask + 1u)) == 0) {
+        r[regIdx] = (cur & ~mask) | ((cur + static_cast<uint32_t>(delta)) & mask);
+        return;
+    }
+    r[regIdx] = (cur + static_cast<uint32_t>(delta)) & kMask24;
 }
 
 uint32_t Dsp56303::calcEa(uint8_t eaMode, bool& isImm, uint32_t& extWord, bool& usedExt, bool fetchExt) {
@@ -984,7 +1023,7 @@ VA_COLD_ABI void Dsp56303::execParallelAlu(uint8_t aluByte, int64_t& aOut, int64
 
         const int64_t s1 = signExt24(readReg(kQqqMpy[qqq][0]));
         const int64_t s2 = signExt24(readReg(kQqqMpy[qqq][1]));
-        int64_t prod = (s1 * s2) << 1;
+        int64_t prod = shl64(s1 * s2, 1u);
         if (negate) prod = -prod;
 
         int64_t res = (kind >= 2) ? (readAcc56(dIdx) + prod) : prod;
@@ -1083,7 +1122,7 @@ VA_COLD_ABI void Dsp56303::execParallelAlu(uint8_t aluByte, int64_t& aOut, int64
     if (jjj == 2 || jjj == 3) {
         const uint32_t hi = (jjj == 2) ? x1 : y1;
         const uint32_t lo = (jjj == 2) ? x0 : y0;
-        const int64_t xy56 = (int64_t(signExt24(hi)) << 24) | int64_t(lo & kMask24);
+        const int64_t xy56 = signExt24To56(hi) | int64_t(lo & kMask24);
         if (kkk == 0) { setDest(dIdx, doAdd56(accD, xy56, false)); return; }
         if (kkk == 1) { setDest(dIdx, doAdd56(accD, xy56, false, (sr & SR_C) ? 1ULL : 0ULL)); return; }
         if (kkk == 2) {
@@ -1095,7 +1134,7 @@ VA_COLD_ABI void Dsp56303::execParallelAlu(uint8_t aluByte, int64_t& aOut, int64
                 return;
             }
             const bool c = ((accD >> 55) & 1LL) != 0;
-            const int64_t res = signExt56(accD << 1);
+            const int64_t res = signExt56(shl64(accD, 1u));
             const bool ovf = (((accD >> 55) & 1LL) != ((accD >> 54) & 1LL));
             setDest(dIdx, res);
             if (updateCcr) updateCcrFromAcc(res, true, c, true, ovf);
@@ -1141,7 +1180,7 @@ VA_COLD_ABI void Dsp56303::execParallelAlu(uint8_t aluByte, int64_t& aOut, int64
 
     // jjj 4..7: single register X0/Y0/X1/Y1
     const uint32_t s24 = readReg(kJjRegs[jjj & 3u]);
-    const int64_t s56 = int64_t(signExt24(s24)) << 24;
+    const int64_t s56 = signExt24To56(s24);
     const uint32_t d1 = static_cast<uint32_t>((accD >> 24) & kMask24);
     if (kkk == 0) { setDest(dIdx, doAdd56(accD, s56, false)); return; }
     if (kkk == 1) { setDest(dIdx, s56); return; }
@@ -1290,8 +1329,8 @@ VA_COLD_ABI void Dsp56303::execParallel(uint32_t op, uint8_t moveType) {
                     case 1: b = signExt56((b & 0x00FF000000000000LL) | (int64_t(vx) << 24) | int64_t(vy)); moveWroteB = true; break;
                     case 2: x1 = vx; x0 = vy; break;
                     case 3: y1 = vx; y0 = vy; break;
-                    case 4: a = signExt56((int64_t(signExt24(vx)) << 24) | int64_t(vy)); moveWroteA = true; break;
-                    case 5: b = signExt56((int64_t(signExt24(vx)) << 24) | int64_t(vy)); moveWroteB = true; break;
+                    case 4: a = signExt56(signExt24To56(vx) | int64_t(vy)); moveWroteA = true; break;
+                    case 5: b = signExt56(signExt24To56(vx) | int64_t(vy)); moveWroteB = true; break;
                     case 6: writeReg(REG_A, vx); writeReg(REG_B, vy); moveWroteA = moveWroteB = true; break;
                     case 7: writeReg(REG_B, vx); writeReg(REG_A, vy); moveWroteA = moveWroteB = true; break;
                 }
@@ -1372,16 +1411,20 @@ VA_COLD_ABI void Dsp56303::execNonParallel(uint32_t op) {
     }
     if (op == 0x000008u || op == 0x000009u) {
         const int dIdx = op & 1;
-        const int64_t v = signExt56(readAcc56(dIdx) + 1LL);
+        const int64_t cur = readAcc56(dIdx);
+        const int64_t full = cur + 1LL;
+        const int64_t v = signExt56(full);
         writeAcc56(dIdx, v);
-        updateCcrFromAcc(v, true, false, true, false);
+        updateCcrFromAcc(v, true, cur == -1LL, true, full != v);
         return;
     }
     if (op == 0x00000Au || op == 0x00000Bu) {
         const int dIdx = op & 1;
-        const int64_t v = signExt56(readAcc56(dIdx) - 1LL);
+        const int64_t cur = readAcc56(dIdx);
+        const int64_t full = cur - 1LL;
+        const int64_t v = signExt56(full);
         writeAcc56(dIdx, v);
-        updateCcrFromAcc(v, true, false, true, false);
+        updateCcrFromAcc(v, true, cur == 0LL, true, full != v);
         return;
     }
     if (op == 0x000203u) { // DO FOREVER, expr
@@ -1436,7 +1479,7 @@ VA_COLD_ABI void Dsp56303::execNonParallel(uint32_t op) {
 
     auto doImmAlu = [&](uint8_t opCode3, int dIdx, uint32_t val24) {
         const int64_t accD = readAcc56(dIdx);
-        const int64_t s56 = int64_t(signExt24(val24)) << 24;
+        const int64_t s56 = signExt24To56(val24);
         const uint32_t d1 = static_cast<uint32_t>((accD >> 24) & kMask24);
         if (opCode3 == 0) {
             const int64_t res = signExt56(accD + s56);
@@ -1490,7 +1533,7 @@ VA_COLD_ABI void Dsp56303::execNonParallel(uint32_t op) {
                 carry = ((val >> (56 - sh)) & 1LL) != 0;
                 const int64_t signBits = val >> (55 - sh);
                 ovf = (signBits != 0 && signBits != -1);
-                res = signExt56(val << sh);
+                res = signExt56(shl64(val, sh));
             }
         }
         if (sh > 0 && isRight) {
@@ -1546,7 +1589,7 @@ VA_COLD_ABI void Dsp56303::execNonParallel(uint32_t op) {
                 const int dIdx = (op >> 3) & 1;
                 const bool negate = ((op >> 2) & 1u) != 0;
                 const uint8_t kind = static_cast<uint8_t>(op & 3u);
-                int64_t prod = (int64_t(signExt24(imm24)) * int64_t(signExt24(readReg(kJjRegs[qq])))) << 1;
+                int64_t prod = shl64(int64_t(signExt24(imm24)) * int64_t(signExt24(readReg(kJjRegs[qq]))), 1u);
                 if (negate) prod = -prod;
                 int64_t res = (kind >= 2) ? (readAcc56(dIdx) + prod) : prod;
                 if (kind == 1 || kind == 3) res = roundAcc56(res, sr);
@@ -1562,7 +1605,7 @@ VA_COLD_ABI void Dsp56303::execNonParallel(uint32_t op) {
                 const bool negate = ((op >> 2) & 1u) != 0;
                 const uint8_t kind = static_cast<uint8_t>(op & 3u);
                 const int64_t sVal = signExt24(readReg(kMulShiftRegs[qq]));
-                int64_t prod = (shift <= 24) ? (sVal << (24 - shift)) : (sVal >> (shift - 24));
+                int64_t prod = (shift <= 24) ? shl64(sVal, 24u - shift) : (sVal >> (shift - 24));
                 if (negate) prod = -prod;
                 int64_t res = (kind >= 2) ? (readAcc56(dIdx) + prod) : prod;
                 if (kind == 1 || kind == 3) res = roundAcc56(res, sr);
@@ -1580,7 +1623,7 @@ VA_COLD_ABI void Dsp56303::execNonParallel(uint32_t op) {
                 const uint32_t r2 = readReg(kQqqqMpy[qq][1]);
                 const int64_t v1 = (ss == 3) ? int64_t(r1) : int64_t(signExt24(r1));
                 const int64_t v2 = (ss == 0) ? int64_t(signExt24(r2)) : int64_t(r2);
-                int64_t prod = (v1 * v2) << 1;
+                int64_t prod = shl64(v1 * v2, 1u);
                 if (neg) prod = -prod;
                 const int64_t res = (readAcc56(dIdx) >> 24) + prod;
                 const int64_t res56 = signExt56(res);
@@ -1597,7 +1640,7 @@ VA_COLD_ABI void Dsp56303::execNonParallel(uint32_t op) {
                 const uint32_t r1 = readReg(kQqqqMpy[qq][0]);
                 const uint32_t r2 = readReg(kQqqqMpy[qq][1]);
                 const int64_t v1 = isUu ? int64_t(r1) : int64_t(signExt24(r1));
-                int64_t prod = (v1 * int64_t(r2)) << 1;
+                int64_t prod = shl64(v1 * int64_t(r2), 1u);
                 if (neg) prod = -prod;
                 const int64_t res = isMpy ? prod : (readAcc56(dIdx) + prod);
                 const int64_t res56 = signExt56(res);
@@ -1611,10 +1654,12 @@ VA_COLD_ABI void Dsp56303::execNonParallel(uint32_t op) {
                 const uint32_t s24 = readReg(kJjRegs[jj]);
                 const int64_t accD = readAcc56(dIdx);
                 const bool prevSame = (((accD >> 55) & 1LL) == ((s24 >> 23) & 1u));
-                const int64_t shifted = signExt56((accD << 1) | ((sr & SR_C) ? 1LL : 0LL));
-                const int64_t s56 = int64_t(signExt24(s24)) << 24;
+                const int64_t shifted = signExt56(shl64(accD, 1u) | ((sr & SR_C) ? 1LL : 0LL));
+                const int64_t s56 = signExt24To56(s24);
+                const bool ovf = (((accD >> 55) ^ (accD >> 54)) & 1LL) != 0;
                 const int64_t res = prevSame ? signExt56(shifted - s56) : signExt56(shifted + s56);
                 writeAcc56(dIdx, res);
+                sr = ovf ? (sr | SR_V | SR_L) : (sr & ~SR_V);
                 sr = (res >= 0) ? (sr | SR_C) : (sr & ~SR_C);
                 return;
             }
@@ -1875,7 +1920,7 @@ VA_COLD_ABI void Dsp56303::execNonParallel(uint32_t op) {
             if ((op & 0xFFC0EFu) == 0x06C000u) {
                 const bool isRel = ((op >> 4) & 1u) != 0;
                 const uint32_t base = pc - 1;
-                const uint32_t cnt = readReg(static_cast<uint8_t>((op >> 8) & 0x3Fu)) & 0xFFFFu;
+                const uint32_t cnt = readReg(static_cast<uint8_t>((op >> 8) & 0x3Fu)) & kMask24;
                 const uint32_t word = readP(pc);
                 pc = (pc + 1) & kMask24;
                 const uint32_t endAddr = isRel ? (static_cast<uint32_t>(base + signExt24(word)) & kMask24)
@@ -1895,7 +1940,7 @@ VA_COLD_ABI void Dsp56303::execNonParallel(uint32_t op) {
                     uint32_t extW = 0;
                     addr = calcEa(static_cast<uint8_t>(addr), isImm, extW, usedExt);
                 }
-                const uint32_t cnt = (isY ? readY(addr) : readX(addr)) & 0xFFFFu;
+                const uint32_t cnt = (isY ? readY(addr) : readX(addr)) & kMask24;
                 const uint32_t word = readP(pc);
                 pc = (pc + 1) & kMask24;
                 const uint32_t endAddr = isRel ? (static_cast<uint32_t>(base + signExt24(word)) & kMask24)
@@ -1914,7 +1959,7 @@ VA_COLD_ABI void Dsp56303::execNonParallel(uint32_t op) {
             }
             // REP S (0x06C020)
             if ((op & 0xFFC0FFu) == 0x06C020u) {
-                const uint32_t cnt = readReg(static_cast<uint8_t>((op >> 8) & 0x3Fu)) & 0xFFFFu;
+                const uint32_t cnt = readReg(static_cast<uint8_t>((op >> 8) & 0x3Fu)) & kMask24;
                 if (cnt == 0) { pc = (pc + 1) & kMask24; return; }
                 savedLc = lc;
                 lc = cnt;
@@ -1931,7 +1976,7 @@ VA_COLD_ABI void Dsp56303::execNonParallel(uint32_t op) {
                     uint32_t extW = 0;
                     addr = calcEa(static_cast<uint8_t>(addr), isImm, extW, usedExt);
                 }
-                const uint32_t cnt = (isY ? readY(addr) : readX(addr)) & 0xFFFFu;
+                const uint32_t cnt = (isY ? readY(addr) : readX(addr)) & kMask24;
                 if (cnt == 0) { pc = (pc + 1) & kMask24; return; }
                 savedLc = lc;
                 lc = cnt;
@@ -2099,10 +2144,16 @@ VA_COLD_ABI void Dsp56303::execNonParallel(uint32_t op) {
                 const uint8_t reg = static_cast<uint8_t>((op >> 8) & 0x3Fu);
                 const bool b5 = ((op >> 5) & 1u) != 0;
                 const uint32_t bit = op & 0x1Fu;
-                uint32_t v = readReg(reg);
-                sr = (v & (1u << bit)) ? (sr | SR_C) : (sr & ~SR_C);
-                if (pfx == 0xA) { writeReg(reg, b5 ? (v | (1u << bit)) : (v & ~(1u << bit))); return; }
-                if (!b5) writeReg(reg, v ^ (1u << bit));
+                const uint32_t bitMask = 1u << bit;
+                const uint32_t v = readReg(reg);
+                const bool oldBit = (v & bitMask) != 0;
+                const bool isBtst = (pfx == 0xB && b5);
+                if (pfx == 0xA)
+                    writeReg(reg, b5 ? (v | bitMask) : (v & ~bitMask));
+                if (pfx == 0xB && !b5)
+                    writeReg(reg, v ^ bitMask);
+                if (reg != REG_SR || bit != 0 || isBtst)
+                    sr = oldBit ? (sr | SR_C) : (sr & ~SR_C);
                 return;
             }
             // BCLR/BSET/BCHG/BTST pp / ea / aa
@@ -2246,7 +2297,7 @@ VA_COLD_ABI void Dsp56303::execNonParallel(uint32_t op) {
                         }
                         r24 = 9 - leading;
                     }
-                    writeAcc56(dIdx, int64_t(r24) << 24);
+                    writeAcc56(dIdx, shl64(r24, 24u));
                     sr &= ~(SR_N | SR_Z | SR_V);
                     if (r24 == 0) sr |= SR_Z;
                     if (r24 < 0) sr |= SR_N;
@@ -2295,17 +2346,20 @@ VA_COLD_ABI void Dsp56303::execNonParallel(uint32_t op) {
                     updateCcrFromAcc(res56, true, false, true, false);
                     return;
                 }
-                // CMPU S, D (0x0C1FF0)
+                // CMPU S, D (0x0C1FF0): compare full 56-bit unsigned D against S1
+                // (24-bit S1 aligned to bits 47..24, zero-extended in 55..48 and zero-filled in 23..0).
                 if ((op & 0xFFFFF0u) == 0x0C1FF0u) {
                     const uint8_t ggg = static_cast<uint8_t>((op >> 1) & 7u);
                     const int dIdx = op & 1;
-                    const uint32_t d1 = static_cast<uint32_t>((readAcc56(dIdx) >> 24) & kMask24);
-                    const uint32_t sVal = (ggg == 0) ? static_cast<uint32_t>((readAcc56(dIdx ^ 1) >> 24) & kMask24)
-                                                     : readReg(decodeSssReg(ggg));
+                    const uint64_t uD = static_cast<uint64_t>(readAcc56(dIdx)) & 0x00FFFFFFFFFFFFFFULL;
+                    const uint64_t uS = (ggg == 0)
+                        ? (static_cast<uint64_t>(readAcc56(dIdx ^ 1)) & 0x00FFFFFFFFFFFFFFULL)
+                        : (static_cast<uint64_t>(readReg(decodeSssReg(ggg)) & kMask24) << 24);
+                    const uint64_t uRes = (uD - uS) & 0x00FFFFFFFFFFFFFFULL;
                     sr &= ~(SR_C | SR_Z | SR_N | SR_V);
-                    if (d1 == sVal) sr |= SR_Z;
-                    if (d1 < sVal) sr |= SR_C;
-                    if ((d1 - sVal) & 0x800000u) sr |= SR_N;
+                    if (uD == uS) sr |= SR_Z;
+                    if (uD < uS) sr |= SR_C;
+                    if ((uRes & (1ULL << 55)) != 0) sr |= SR_N;
                     return;
                 }
             }
@@ -2695,7 +2749,7 @@ void Dsp56303::execAluFast(const DecodedOp& dec, int64_t& aOut, int64_t& bOut, b
             const uint8_t meta = dec.aluMeta;
             const int64_t s1 = signExt24(xy[(meta >> 4) & 3u]);
             const int64_t s2 = signExt24(xy[(meta >> 6) & 3u]);
-            int64_t prod = (s1 * s2) << 1;
+            int64_t prod = shl64(s1 * s2, 1u);
             if (meta & 2u) prod = -prod;
             const int dIdx = meta & 1;
             int64_t res = (meta & 8u) ? ((dIdx == 0 ? a : b) + prod) : prod;
@@ -2733,7 +2787,7 @@ void Dsp56303::execAluFast(const DecodedOp& dec, int64_t& aOut, int64_t& bOut, b
             const bool isSub = (meta & 2u) != 0;
             const bool isCmp = (meta & 8u) != 0;
             const int64_t dst = (dIdx == 0) ? a : b;
-            const int64_t src = int64_t(signExt24(xy[(meta >> 4) & 3u])) << 24;
+            const int64_t src = signExt24To56(xy[(meta >> 4) & 3u]);
             const int64_t res56 = signExt56(isSub ? (dst - src) : (dst + src));
             if (!isCmp && dIdx == 0) { aOut = res56; wA = true; }
             if (!isCmp && dIdx != 0) { bOut = res56; wB = true; }
@@ -2753,7 +2807,7 @@ void Dsp56303::execAluFast(const DecodedOp& dec, int64_t& aOut, int64_t& bOut, b
             bOut = a; wB = true;
             return;
         case AluKind::TfrXy: {
-            const int64_t s56 = int64_t(signExt24(xy[(dec.aluMeta >> 4) & 3u])) << 24;
+            const int64_t s56 = signExt24To56(xy[(dec.aluMeta >> 4) & 3u]);
             if ((dec.aluMeta & 1u) == 0) { aOut = s56; wA = true; return; }
             bOut = s56; wB = true;
             return;
@@ -2767,7 +2821,7 @@ void Dsp56303::execAluFast(const DecodedOp& dec, int64_t& aOut, int64_t& bOut, b
             const int dIdx = dec.aluMeta & 1;
             const int64_t accD = (dIdx == 0) ? a : b;
             const bool isAsl = (dec.aluMeta & 2u) != 0;
-            const int64_t res56 = isAsl ? signExt56(accD << 1) : (accD >> 1);
+            const int64_t res56 = isAsl ? signExt56(shl64(accD, 1u)) : (accD >> 1);
             if (dIdx == 0) { aOut = res56; wA = true; }
             if (dIdx != 0) { bOut = res56; wB = true; }
             const bool carry = isAsl ? (((accD >> 55) & 1) != 0) : ((accD & 1) != 0);
@@ -2974,10 +3028,10 @@ VA_COLD_ABI void Dsp56303::execDecoded(const DecodedOp& dec) {
                     case 1: b = signExt56((b & 0x00FF000000000000LL) | (int64_t(vx) << 24) | int64_t(vy)); mB = true; break;
                     case 2: x1 = vx; x0 = vy; break;
                     case 3: y1 = vx; y0 = vy; break;
-                    case 4: a = signExt56((int64_t(signExt24(vx)) << 24) | int64_t(vy)); mA = true; break;
-                    case 5: b = signExt56((int64_t(signExt24(vx)) << 24) | int64_t(vy)); mB = true; break;
-                    case 6: a = int64_t(signExt24(vx)) << 24; b = int64_t(signExt24(vy)) << 24; mA = mB = true; break;
-                    case 7: b = int64_t(signExt24(vx)) << 24; a = int64_t(signExt24(vy)) << 24; mA = mB = true; break;
+                    case 4: a = signExt56(signExt24To56(vx) | int64_t(vy)); mA = true; break;
+                    case 5: b = signExt56(signExt24To56(vx) | int64_t(vy)); mB = true; break;
+                    case 6: a = signExt24To56(vx); b = signExt24To56(vy); mA = mB = true; break;
+                    case 7: b = signExt24To56(vx); a = signExt24To56(vy); mA = mB = true; break;
                 }
             }
             if ((dec.c & 2u) == 0) {
@@ -3014,7 +3068,7 @@ VA_COLD_ABI void Dsp56303::execDecoded(const DecodedOp& dec) {
         case DecKind::MulShift: {
             const uint8_t shift = dec.a;
             const int64_t sVal = signExt24(xy[dec.b & 3u]);
-            int64_t prod = (shift <= 24) ? (sVal << (24 - shift)) : (sVal >> (shift - 24));
+            int64_t prod = (shift <= 24) ? shl64(sVal, 24u - shift) : (sVal >> (shift - 24));
             if (dec.c & 4u) prod = -prod;
             const int dIdx = (dec.c >> 3) & 1;
             const uint8_t kind = dec.c & 3u;
@@ -3073,7 +3127,7 @@ VA_COLD_ABI void Dsp56303::execDecoded(const DecodedOp& dec) {
                     carry = ((val >> (56 - sh)) & 1LL) != 0;
                     const int64_t sb = val >> (55 - sh);
                     ovf = (sb != 0 && sb != -1);
-                    res = signExt56(val << sh);
+                    res = signExt56(shl64(val, sh));
                 }
             }
             if (sh > 0 && isRight) {
@@ -3248,6 +3302,9 @@ int Dsp56303::runInstructions(int maxInsns) {
     const DecodedOp* dec = nullptr;
     const DecodedOp* pcPtr = nullptr;
     uint32_t stopPc = 0;
+    int batch = 0;
+    int ran = 0;
+    int timerSyncedRan = 0;
 
 #if defined(__GNUC__) || defined(__clang__)
 #define V56_INL __attribute__((always_inline))
@@ -3259,6 +3316,12 @@ int Dsp56303::runInstructions(int maxInsns) {
 #define V56_UNLIKELY(x) (x)
 #endif
 
+    auto syncTimers = [&]() V56_INL {
+        if (ran > timerSyncedRan) {
+            advanceTimersBy(static_cast<uint32_t>(ran - timerSyncedRan));
+            timerSyncedRan = ran;
+        }
+    };
     auto syncOut = [&]() V56_INL { a = rA; b = rB; pc = rPc; sr = rSr; };
     auto syncIn = [&]() V56_INL {
         const uint32_t prevLa = laPlus1;
@@ -3266,18 +3329,32 @@ int Dsp56303::runInstructions(int maxInsns) {
         laPlus1 = (rSr & SR_LF) ? ((la + 1u) & kMask24) : 0xFFFFFFFFu;
         omrDe = (omr & 0x04u) != 0;
         irqReady = hasServiceableIrq(rSr);
+        if (V56_UNLIKELY(timerRegWritten_)) {
+            timerRegWritten_ = false;
+            const int left = batch - ran;
+            if (left > 0) {
+                const uint32_t dist = cyclesToNextTimerEvent();
+                if (dist < static_cast<uint32_t>(left))
+                    batch = ran + static_cast<int>(dist);
+            }
+            stopPc = rPc;
+        }
         if (V56_UNLIKELY(irqReady || laPlus1 != prevLa))
             stopPc = rPc;
     };
 
     // Keep [&] lambdas force-inlined so hot locals stay in GPRs; the cold targets use VA_COLD_ABI (preserve_most).
     auto rdPeriphSlow = [&](uint32_t addr) V56_INL -> uint32_t {
+        if (addr >= 0xFFFF82u && addr <= 0xFFFF8Fu)
+            syncTimers();
         syncOut();
         const uint32_t v = readPeriph(addr);
         syncIn();
         return v;
     };
     auto wrPeriphSlow = [&](uint32_t addr, uint32_t val) V56_INL {
+        if (addr >= 0xFFFF82u && addr <= 0xFFFF8Fu)
+            syncTimers();
         syncOut();
         writePeriph(addr, val);
         syncIn();
@@ -3319,14 +3396,7 @@ int Dsp56303::runInstructions(int maxInsns) {
         if ((addr - kExtBase) < kExtSize) {
             const uint32_t idx = addr - kExtBase;
             extP[idx] = val;
-            if (extPageP[idx >> 8] && cExt[idx].kind != DecKind::Uncompiled) {
-                cExt[idx].kind = DecKind::Uncompiled;
-                cExt[idx].handler = compileHandler;
-            }
-            if (idx > 0 && extPageP[(idx - 1u) >> 8] && cExt[idx - 1u].kind != DecKind::Uncompiled) {
-                cExt[idx - 1u].kind = DecKind::Uncompiled;
-                cExt[idx - 1u].handler = compileHandler;
-            }
+            invalidateExtCacheAt(extPageP, cExt, compileHandler, idx);
             return;
         }
         if (V56_UNLIKELY(addr >= 0xFFFF80u)) wrPeriphSlow(addr, val);
@@ -3351,42 +3421,22 @@ int Dsp56303::runInstructions(int maxInsns) {
         if ((addr - kExtBase) < kExtSize) {
             const uint32_t idx = addr - kExtBase;
             extP[idx] = val;
-            if (extPageP[idx >> 8] && cExt[idx].kind != DecKind::Uncompiled) {
-                cExt[idx].kind = DecKind::Uncompiled;
-                cExt[idx].handler = compileHandler;
-            }
-            if (idx > 0 && extPageP[(idx - 1u) >> 8] && cExt[idx - 1u].kind != DecKind::Uncompiled) {
-                cExt[idx - 1u].kind = DecKind::Uncompiled;
-                cExt[idx - 1u].handler = compileHandler;
-            }
+            invalidateExtCacheAt(extPageP, cExt, compileHandler, idx);
             return;
         }
         if (V56_UNLIKELY(addr >= 0xFFFF80u)) wrPeriphSlow(addr, val);
     };
     auto modStep = [&](uint8_t reg, uint32_t cur, uint32_t mod, int32_t delta) V56_INL -> uint32_t {
-        if ((mod & 0xFFFFu) == 0xFFFFu)
-            return static_cast<uint32_t>(cur + delta) & kMask24;
-        if (mod > 0 && mod < 0x8000u) {
-#if defined(__GNUC__) || defined(__clang__)
-            const uint32_t p2 = 1u << (32 - __builtin_clz(mod));
-#else
-            uint32_t p2 = 1u;
-            while (p2 <= mod) p2 <<= 1;
-#endif
-            const uint32_t absD = static_cast<uint32_t>((delta < 0) ? -delta : delta);
-            if (absD != 0 && (absD & (p2 - 1u)) == 0)
-                return static_cast<uint32_t>(cur + delta) & kMask24;
-            const uint32_t base = cur & ~(p2 - 1u);
-            const int32_t lo = static_cast<int32_t>(base);
-            const int32_t hi = static_cast<int32_t>(base + mod);
-            int32_t next = static_cast<int32_t>(cur) + delta;
-            if (next > hi) next -= static_cast<int32_t>(mod + 1u);
-            if (next < lo) next += static_cast<int32_t>(mod + 1u);
-            return static_cast<uint32_t>(next) & kMask24;
-        }
+        if (mod == 0xFFFFFFu)
+            return (cur + static_cast<uint32_t>(delta)) & kMask24;
+        if (mod > 0 && mod < 0x800000u)
+            return calcModuloAddr(cur, mod, delta);
+        const uint32_t saved = rP[reg];
         rP[reg] = cur;
         updateAddrReg(reg, delta);
-        return rP[reg];
+        const uint32_t next = rP[reg];
+        rP[reg] = saved;
+        return next;
     };
     auto eaFast = [&](uint8_t eaMode) V56_INL -> uint32_t {
         const uint8_t mode = (eaMode >> 3) & 7u;
@@ -3417,7 +3467,7 @@ int Dsp56303::runInstructions(int maxInsns) {
     };
     auto limAcc = [&](int64_t acc) V56_INL -> uint32_t {
         if ((rSr & (SR_S0 | SR_S1)) != 0) {
-            if (rSr & SR_S1) acc <<= 1;
+            if (rSr & SR_S1) acc = shl64(acc, 1u);
             if ((rSr & SR_S1) == 0) acc >>= 1;
         }
         const int64_t ext = acc >> 47;
@@ -3442,8 +3492,8 @@ int Dsp56303::runInstructions(int maxInsns) {
         val &= kMask24;
         if ((idx - REG_X0) < 4u) { xyP[idx - REG_X0] = val; return; }
         if ((idx - REG_R0) < 8u) { rP[idx - REG_R0] = val; return; }
-        if (idx == REG_A)  { rA = int64_t(signExt24(val)) << 24; return; }
-        if (idx == REG_B)  { rB = int64_t(signExt24(val)) << 24; return; }
+        if (idx == REG_A)  { rA = signExt24To56(val); return; }
+        if (idx == REG_B)  { rB = signExt24To56(val); return; }
         if (idx == REG_A1) { rA = signExt56((rA & ~0x0000FFFFFF000000LL) | (int64_t(val) << 24)); return; }
         if (idx == REG_B1) { rB = signExt56((rB & ~0x0000FFFFFF000000LL) | (int64_t(val) << 24)); return; }
         if (idx == REG_A0) { rA = signExt56((rA & ~int64_t(kMask24)) | int64_t(val)); return; }
@@ -3455,10 +3505,11 @@ int Dsp56303::runInstructions(int maxInsns) {
         if (res56 == 0) s |= SR_Z;
         if (res56 < 0)  s |= SR_N;
         int64_t v = res56;
-        if (__builtin_expect((s & (SR_S0 | SR_S1)) != 0, 0)) v = (s & SR_S1) ? (v << 1) : (v >> 1);
+        if (V56_UNLIKELY((s & (SR_S0 | SR_S1)) != 0)) v = (s & SR_S1) ? shl64(v, 1u) : (v >> 1);
         const int64_t ext = v >> 47;
         if (ext != 0 && ext != -1) s |= SR_E;
-        if (((v ^ (v << 1)) & (1LL << 47)) == 0) s |= SR_U;
+        const uint64_t uv = static_cast<uint64_t>(v);
+        if (((uv ^ (uv << 1)) & (1ULL << 47)) == 0) s |= SR_U;
         rSr = s;
     };
     auto evalCondFast = [&](uint8_t cc) V56_INL -> bool {
@@ -3491,7 +3542,7 @@ int Dsp56303::runInstructions(int maxInsns) {
     auto aluMpyInline = [&](uint8_t meta, bool updateFlags, int64_t& aOut, int64_t& bOut, bool& wA, bool& wB) V56_INL {
         const int64_t v1 = signExt24(xyP[(meta >> 4) & 3u]);
         const int64_t v2 = signExt24(xyP[(meta >> 6) & 3u]);
-        int64_t prod = (v1 * v2) << 1;
+        int64_t prod = shl64(v1 * v2, 1u);
         if (meta & 2u) prod = -prod;
         const int dIdx = meta & 1;
         int64_t res = (meta & 8u) ? ((dIdx == 0 ? rA : rB) + prod) : prod;
@@ -3534,7 +3585,7 @@ int Dsp56303::runInstructions(int maxInsns) {
             }
             case AluKind::AddSubXy: {
                 const int dIdx = opDec.aluMeta & 1;
-                const int64_t src = int64_t(signExt24(xyP[(opDec.aluMeta >> 4) & 3u])) << 24;
+                const int64_t src = signExt24To56(xyP[(opDec.aluMeta >> 4) & 3u]);
                 const int64_t dst = (dIdx == 0) ? rA : rB;
                 const bool isSub = (opDec.aluMeta & 2u) != 0;
                 const bool isCmp = (opDec.aluMeta & 8u) != 0;
@@ -3564,7 +3615,7 @@ int Dsp56303::runInstructions(int maxInsns) {
             }
             case AluKind::TfrXy: {
                 const int dIdx = opDec.aluMeta & 1;
-                const int64_t src = int64_t(signExt24(xyP[(opDec.aluMeta >> 4) & 3u])) << 24;
+                const int64_t src = signExt24To56(xyP[(opDec.aluMeta >> 4) & 3u]);
                 if (dIdx == 0) { aOut = src; wA = true; }
                 if (dIdx != 0) { bOut = src; wB = true; }
                 return;
@@ -3581,7 +3632,7 @@ int Dsp56303::runInstructions(int maxInsns) {
                 const int dIdx = opDec.aluMeta & 1;
                 const int64_t dst = (dIdx == 0) ? rA : rB;
                 const bool isLeft = (opDec.aluMeta & 2u) != 0;
-                const int64_t res56 = isLeft ? signExt56(dst << 1) : (dst >> 1);
+                const int64_t res56 = isLeft ? signExt56(shl64(dst, 1u)) : (dst >> 1);
                 if (dIdx == 0) { aOut = res56; wA = true; }
                 if (dIdx != 0) { bOut = res56; wB = true; }
                 if (opDec.needCcr != 0 || rPc == laPlus1) {
@@ -3672,16 +3723,25 @@ int Dsp56303::runInstructions(int maxInsns) {
 #endif
 
     while (remaining > 0) {
-        if (hasServiceableIrq(rSr)) {
+        batch = 0;
+        ran = 0;
+        timerSyncedRan = 0;
+        timerRegWritten_ = false;
+        int irqCount = 0;
+        while (hasServiceableIrq(rSr) && irqCount < 16) {
             syncOut();
-            (void)serviceInterrupts();
+            const bool serviced = serviceInterrupts();
             syncIn();
+            if (!serviced)
+                break;
+            ++irqCount;
         }
+        timerRegWritten_ = false;
 
         const uint32_t timerDist = cyclesToNextTimerEvent();
-        int batch = (static_cast<uint32_t>(remaining) < timerDist)
-                  ? remaining
-                  : static_cast<int>(timerDist);
+        batch = (static_cast<uint32_t>(remaining) < timerDist)
+              ? remaining
+              : static_cast<int>(timerDist);
         if (batch <= 0)
             batch = 1;
 
@@ -3691,7 +3751,6 @@ int Dsp56303::runInstructions(int maxInsns) {
             continue;
         }
 
-        int ran = 0;
         irqReady = false;
 
 #if defined(__GNUC__) || defined(__clang__)
@@ -3822,6 +3881,8 @@ int Dsp56303::runInstructions(int maxInsns) {
             if (rPc >= kIntPSize && (rPc - kExtBase) >= kExtSize) {
                 rPc = (rPc + 1u) & kMask24;
                 ++ran;
+                if (ran >= batch)
+                    goto L_BatchEnd;
             }
             syncSeg();
             if (rPc >= stopPc)
@@ -3830,14 +3891,15 @@ int Dsp56303::runInstructions(int maxInsns) {
         }
 
         L_RepStep: {
+            if (__builtin_expect(ran >= batch || halted, 0)) goto L_BatchEnd;
+            ++ran;
+            syncTimers();
             syncOut();
             const DecodedOp& rDec = getDecoded(rPc);
             execDecoded(rDec);
-            ++ran;
             if (lc > 1) {
                 --lc;
                 syncIn();
-                if (ran >= batch || halted) goto L_BatchEnd;
                 goto L_RepStep;
             }
             lc = savedLc;
@@ -4103,10 +4165,10 @@ int Dsp56303::runInstructions(int maxInsns) {
                     case 1: rB = signExt56((rB & 0xFF000000000000LL) | (int64_t(vx) << 24) | int64_t(vy)); mB = true; break;
                     case 2: xyP[1] = vx; xyP[0] = vy; break;
                     case 3: xyP[3] = vx; xyP[2] = vy; break;
-                    case 4: rA = signExt56((int64_t(signExt24(vx)) << 24) | int64_t(vy)); mA = true; break;
-                    case 5: rB = signExt56((int64_t(signExt24(vx)) << 24) | int64_t(vy)); mB = true; break;
-                    case 6: rA = int64_t(signExt24(vx)) << 24; rB = int64_t(signExt24(vy)) << 24; mA = mB = true; break;
-                    default: rB = int64_t(signExt24(vx)) << 24; rA = int64_t(signExt24(vy)) << 24; mA = mB = true; break;
+                    case 4: rA = signExt56(signExt24To56(vx) | int64_t(vy)); mA = true; break;
+                    case 5: rB = signExt56(signExt24To56(vx) | int64_t(vy)); mB = true; break;
+                    case 6: rA = signExt24To56(vx); rB = signExt24To56(vy); mA = mB = true; break;
+                    default: rB = signExt24To56(vx); rA = signExt24To56(vy); mA = mB = true; break;
                 }
             } else {
                 uint32_t vx = 0, vy = 0;
@@ -4127,7 +4189,7 @@ int Dsp56303::runInstructions(int maxInsns) {
             V56_END_OP();
         }
         L_ParGeneric: {
-            syncOut(); execParallel(dec->raw, dec->a); syncIn();
+            syncTimers(); syncOut(); execParallel(dec->raw, dec->a); syncIn();
             V56_BRANCH_END();
         }
         L_Rts: {
@@ -4181,7 +4243,7 @@ int Dsp56303::runInstructions(int maxInsns) {
         L_MulShift: {
             const uint8_t shift = dec->a;
             const int64_t sVal = signExt24(xyP[dec->b & 3u]);
-            int64_t prod = (shift <= 24) ? (sVal << (24 - shift)) : (sVal >> (shift - 24));
+            int64_t prod = (shift <= 24) ? shl64(sVal, 24u - shift) : (sVal >> (shift - 24));
             if (dec->c & 4u) prod = -prod;
             const int dIdx = (dec->c >> 3) & 1;
             const uint8_t kind = dec->c & 3u;
@@ -4225,7 +4287,7 @@ int Dsp56303::runInstructions(int maxInsns) {
                     carry = ((val >> (56 - sh)) & 1LL) != 0;
                     const int64_t sb = val >> (55 - sh);
                     ovf = (sb != 0 && sb != -1);
-                    res = signExt56(val << sh);
+                    res = signExt56(shl64(val, sh));
                 }
             }
             if (sh > 0 && isRight) {
@@ -4258,20 +4320,23 @@ int Dsp56303::runInstructions(int maxInsns) {
             const uint32_t bitMask = 1u << dec->b;
             const uint8_t reg = dec->a;
             const uint32_t v = (reg == REG_SR) ? rSr : rdReg(reg);
-            rSr = (v & bitMask) ? (rSr | SR_C) : (rSr & ~SR_C);
+            const bool oldBit = (v & bitMask) != 0;
             if (dec->c != 3u) {
                 const uint32_t nv = (dec->c == 0u) ? (v & ~bitMask)
                                   : ((dec->c == 1u) ? (v | bitMask) : (v ^ bitMask));
                 if (reg == REG_SR) {
                     const uint32_t prevLa = laPlus1;
                     rSr = nv & 0xFBEFFFu;
+                    if (dec->b != 0u)
+                        rSr = oldBit ? (rSr | SR_C) : (rSr & ~SR_C);
                     laPlus1 = (rSr & SR_LF) ? ((la + 1u) & kMask24) : 0xFFFFFFFFu;
                     irqReady = hasServiceableIrq(rSr);
                     if (irqReady || laPlus1 != prevLa) stopPc = rPc;
+                    V56_END_OP();
                 }
-                if (reg != REG_SR)
-                    wrReg(reg, nv);
+                wrReg(reg, nv);
             }
+            rSr = oldBit ? (rSr | SR_C) : (rSr & ~SR_C);
             V56_END_OP();
         }
         L_JBitReg: {
@@ -4318,6 +4383,7 @@ int Dsp56303::runInstructions(int maxInsns) {
             V56_END_OP();
         }
         L_Fallback: {
+            syncTimers();
             syncOut();
             execNonParallel(dec->raw);
             syncIn();
@@ -4333,8 +4399,10 @@ int Dsp56303::runInstructions(int maxInsns) {
         while (ran < batch) {
             if (inRep) {
                 const DecodedOp& rDec = getDecoded(pc);
-                execDecoded(rDec);
                 ++ran;
+                syncTimers();
+                execDecoded(rDec);
+                timerRegWritten_ = false;
                 if (lc > 1) { --lc; continue; }
                 lc = savedLc;
                 inRep = false;
@@ -4352,8 +4420,10 @@ int Dsp56303::runInstructions(int maxInsns) {
                                         ? cExt[curPc - kExtBase]
                                         : getDecoded(curPc));
             pc = (curPc + 1u) & kMask24;
-            execDecoded(dOp);
             ++ran;
+            syncTimers();
+            execDecoded(dOp);
+            timerRegWritten_ = false;
             if (!inRep && (sr & SR_LF) != 0 && pc == ((la + 1u) & kMask24))
                 checkLoopEnd();
             if (halted || hasServiceableIrq(sr))
@@ -4363,7 +4433,7 @@ int Dsp56303::runInstructions(int maxInsns) {
 #endif
 
         totalInsns += static_cast<uint64_t>(ran);
-        advanceTimersBy(static_cast<uint32_t>(ran));
+        syncTimers();
         executed += ran;
         remaining -= ran;
     }

@@ -58,8 +58,13 @@ jobs:
         shell: bash
         run: cmake -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_ARCHITECTURES="arm64;x86_64"
 
-      - name: Configure (Windows / Linux)
-        if: runner.os != 'macOS'
+      - name: Configure (Windows)
+        if: runner.os == 'Windows'
+        shell: bash
+        run: cmake -B build -T ClangCL -DCMAKE_BUILD_TYPE=Release
+
+      - name: Configure (Linux)
+        if: runner.os == 'Linux'
         shell: bash
         run: cmake -B build -DCMAKE_BUILD_TYPE=Release
 
@@ -81,7 +86,7 @@ jobs:
         shell: pwsh
         run: |
           for ($i = 1; $i -le 6; $i++) {
-            try { Invoke-WebRequest -Uri https://github.com/Tracktion/pluginval/releases/download/v1.0.4/pluginval_Windows.zip -OutFile pluginval.zip; Expand-Archive pluginval.zip -DestinationPath pluginval; break }
+            try { Invoke-WebRequest -Uri https://github.com/Tracktion/pluginval/releases/download/v1.0.4/pluginval_Windows.zip -OutFile pluginval.zip; Expand-Archive pluginval.zip -DestinationPath pluginval -Force; break }
             catch { if ($i -eq 6) { throw }; Start-Sleep -Seconds 10 }
           }
           $p = Start-Process -FilePath pluginval/pluginval.exe -ArgumentList '--strictness-level','5','--timeout-ms','600000','--output-dir','pluginval-log','--validate','"build/OpenAMVirusA_artefacts/Release/VST3/OpenAM-VirusA.vst3"' -Wait -PassThru -NoNewWindow
@@ -92,14 +97,19 @@ jobs:
         if: runner.os == 'macOS'
         shell: bash
         run: |
+          set -euo pipefail
           a="build/OpenAMVirusA_artefacts/Release"
           for b in "$a/VST3/OpenAM-VirusA.vst3" "$a/AU/OpenAM-VirusA.component" "$a/CLAP/OpenAM-VirusA.clap" "$a/Standalone/OpenAM-VirusA.app"; do
             if [ -e "$b" ]; then
               codesign --verify --deep --strict "$b"
-              lipo -info "$b/Contents/MacOS/OpenAM-VirusA"
+              info="$(lipo -info "$b/Contents/MacOS/OpenAM-VirusA")"
+              echo "$info"
+              grep -q "arm64" <<< "$info"
+              grep -q "x86_64" <<< "$info"
             fi
           done
           mkdir -p ~/Library/Audio/Plug-Ins/Components
+          rm -rf ~/Library/Audio/Plug-Ins/Components/OpenAM-VirusA.component
           cp -R "$a/AU/OpenAM-VirusA.component" ~/Library/Audio/Plug-Ins/Components/
           killall -9 AudioComponentRegistrar || true
           auval -v aumu VirA Amrc
@@ -108,6 +118,7 @@ jobs:
         if: runner.os == 'Linux'
         shell: bash
         run: |
+          set -euo pipefail
           curl -fsSL --retry 6 --retry-all-errors --retry-delay 10 -o pluginval.zip https://github.com/Tracktion/pluginval/releases/download/v1.0.4/pluginval_Linux.zip
           unzip -q pluginval.zip
           for i in 1 2 3; do
@@ -124,10 +135,10 @@ jobs:
           $a = "build/OpenAMVirusA_artefacts/Release"
           $o = "OpenAM-VirusA-v$v-Windows"
           New-Item -ItemType Directory -Force $o | Out-Null
-          Copy-Item -Recurse "$a/VST3/OpenAM-VirusA.vst3" $o/
-          if (Test-Path "$a/CLAP/OpenAM-VirusA.clap") { Copy-Item -Recurse "$a/CLAP/OpenAM-VirusA.clap" $o/ }
-          Copy-Item "$a/Standalone/OpenAM-VirusA.exe" $o/
-          Copy-Item README.md, LICENSE, fonts/OFL-*.txt $o/ -ErrorAction SilentlyContinue
+          Copy-Item -Recurse "$a/VST3/OpenAM-VirusA.vst3" "$o/"
+          if (Test-Path "$a/CLAP/OpenAM-VirusA.clap") { Copy-Item -Recurse "$a/CLAP/OpenAM-VirusA.clap" "$o/" }
+          Copy-Item "$a/Standalone/OpenAM-VirusA.exe" "$o/"
+          Copy-Item README.md, LICENSE, fonts/OFL-*.txt "$o/"
           Copy-Item roms/README.md "$o/ROM-LICENSE.md"
           Compress-Archive -Path "$o/*" -DestinationPath "$o.zip" -Force
 
@@ -135,6 +146,7 @@ jobs:
         if: runner.os == 'macOS'
         shell: bash
         run: |
+          set -euo pipefail
           v=$(tr -d ' \r\n' < VERSION)
           a="build/OpenAMVirusA_artefacts/Release"
           o="OpenAM-VirusA-v$v-macOS-universal"
@@ -153,6 +165,7 @@ jobs:
         if: runner.os == 'Linux'
         shell: bash
         run: |
+          set -euo pipefail
           v=$(tr -d ' \r\n' < VERSION)
           a="build/OpenAMVirusA_artefacts/Release"
           o="OpenAM-VirusA-v$v-Linux"
@@ -187,6 +200,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ inputs.release_tag || github.ref_name }}
         run: |
+          set -euo pipefail
           if gh release view "$TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
             gh release upload "$TAG" release-assets/* --clobber --repo "${{ github.repository }}"
           else

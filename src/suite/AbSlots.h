@@ -4,6 +4,7 @@
 #include <juce_core/juce_core.h>
 #include <array>
 #include <functional>
+#include <memory>
 
 namespace suite
 {
@@ -97,10 +98,10 @@ public:
         slots_[1].reset();
         const auto a = xml->getStringAttribute("slotA");
         const auto b = xml->getStringAttribute("slotB");
-        if (a.isNotEmpty())
-            slots_[0].fromBase64Encoding(a);
-        if (b.isNotEmpty())
-            slots_[1].fromBase64Encoding(b);
+        if (a.isNotEmpty() && !slots_[0].fromBase64Encoding(a))
+            slots_[0].reset();
+        if (b.isNotEmpty() && !slots_[1].fromBase64Encoding(b))
+            slots_[1].reset();
     }
 
 private:

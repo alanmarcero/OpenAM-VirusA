@@ -7,6 +7,7 @@
 #include "SuiteToolbar.h"
 #include <juce_audio_utils/juce_audio_utils.h>
 #include <juce_gui_basics/juce_gui_basics.h>
+#include <algorithm>
 #include <functional>
 #include <vector>
 
@@ -70,6 +71,7 @@ public:
     {
         setTitle("Extended Settings");
         setDescription("Audio, Low-Latency, MIDI, MPE, Macros, Microtuning, Voice, Interface, Post-FX, and ROM Settings");
+        setWantsKeyboardFocus(true);
 
         closeBtn_.setButtonText("Close");
         closeBtn_.onClick = [this]() {
@@ -87,6 +89,26 @@ public:
         tabs_.addTab("Post-FX", juce::Colour(0xff1e222a), buildPostFxTab(), true);
         tabs_.addTab("Guide", juce::Colour(0xff1e222a), buildGuideTab(), true);
         addAndMakeVisible(tabs_);
+    }
+
+    ~ExtendedSettingsDialog() override
+    {
+        juce::PopupMenu::dismissAllActiveMenus();
+        fileChooser_.reset();
+        tabs_.clearTabs();
+        zeroLatencyToggle_ = nullptr;
+        limiterCombo_ = nullptr;
+    }
+
+    bool keyPressed(const juce::KeyPress &key) override
+    {
+        if (key == juce::KeyPress::escapeKey) {
+            setVisible(false);
+            if (cb_.onClose)
+                cb_.onClose();
+            return true;
+        }
+        return false;
     }
 
     void setTheme(const ToolbarTheme &t)
@@ -123,19 +145,21 @@ private:
 
     juce::Component *buildAudioTab()
     {
-        auto *page = new juce::Component();
+        auto *page = new OwnedPage();
         int y = 10;
 
-        auto addToggle = [&](const juce::String &label, bool val, std::function<void(bool)> fn) {
+        auto addToggle = [&](const juce::String &label, bool val, std::function<void(bool)> fn) -> juce::ToggleButton * {
             auto *tb = new juce::ToggleButton(label);
             tb->setToggleState(val, juce::dontSendNotification);
             tb->onClick = [tb, cbFn = std::move(fn)]() { cbFn(tb->getToggleState()); };
-            tb->setBounds(12, y, 280, 22);
+            tb->setBounds(12, y, 324, 22);
             page->addAndMakeVisible(tb);
             y += 26;
+            return tb;
         };
 
-        auto addCombo = [&](const juce::String &label, const juce::StringArray &items, int curIdx, std::function<void(int)> fn) {
+        auto addCombo = [&](const juce::String &label, const juce::StringArray &items, int curIdx,
+                            std::function<void(int)> fn) -> juce::ComboBox * {
             auto *lbl = new juce::Label({}, label);
             lbl->setBounds(12, y, 160, 22);
             page->addAndMakeVisible(lbl);
@@ -143,24 +167,63 @@ private:
             for (int i = 0; i < items.size(); ++i)
                 cb->addItem(items[i], i + 1);
             cb->setSelectedId(curIdx + 1, juce::dontSendNotification);
-            cb->onChange = [cb, cbFn = std::move(fn)]() { cbFn(cb->getSelectedId() - 1); };
+            cb->onChange = [cb, cbFn = std::move(fn)]() {
+                const int id = cb->getSelectedId();
+                if (id > 0)
+                    cbFn(id - 1);
+            };
             cb->setBounds(176, y, 160, 22);
             page->addAndMakeVisible(cb);
             y += 28;
+            return cb;
         };
 
-        addToggle("Zero-Latency Mode (0-sample lookahead)", settings_.rt.zeroLatencyMode, [this](bool v) {
+        auto addSlider = [&](const juce::String &label, double lo, double hi, double step, double val,
+                             std::function<void(double)> fn) {
+            auto *lbl = new juce::Label({}, label);
+            lbl->setBounds(12, y, 160, 22);
+            page->addAndMakeVisible(lbl);
+            auto *s = new juce::Slider(juce::Slider::LinearHorizontal, juce::Slider::TextBoxRight);
+            s->setRange(lo, hi, step);
+            s->setValue(val, juce::dontSendNotification);
+            s->onValueChange = [s, cbFn = std::move(fn)]() { cbFn(s->getValue()); };
+            s->setBounds(176, y, 160, 22);
+            page->addAndMakeVisible(s);
+            y += 28;
+        };
+
+        zeroLatencyToggle_ = addToggle("Zero-Latency Mode (0-sample lookahead)", settings_.rt.zeroLatencyMode, [this](bool v) {
             settings_.rt.zeroLatencyMode = v;
-            if (v && settings_.rt.limiterMode == static_cast<int>(SafetyLimiter::Mode::Lookahead))
+            if (v && settings_.rt.limiterMode == static_cast<int>(SafetyLimiter::Mode::Lookahead)) {
                 settings_.rt.limiterMode = static_cast<int>(SafetyLimiter::Mode::Brickwall);
+                if (limiterCombo_ != nullptr)
+                    limiterCombo_->setSelectedId(settings_.rt.limiterMode + 1, juce::dontSendNotification);
+            }
             emitChange();
         });
         addCombo("Realtime Quality:", {"1x Low-Latency", "2x Standard", "4x High Quality"}, settings_.rt.realtimeQuality,
                  [this](int idx) { settings_.rt.realtimeQuality = idx; emitChange(); });
         addCombo("Offline Render Quality:", {"1x Low-Latency", "2x Standard", "4x High Quality"}, settings_.rt.offlineQuality,
                  [this](int idx) { settings_.rt.offlineQuality = idx; emitChange(); });
-        addCombo("Safety Limiter:", {"Off", "Soft Clip (0 smp)", "Brickwall (0 smp)", "Lookahead (64 smp)"},
-                 settings_.rt.limiterMode, [this](int idx) { settings_.rt.limiterMode = idx; emitChange(); });
+        settings_.rt.limiterMode = static_cast<int>(SafetyLimiter::effectiveMode(settings_.rt.limiterMode, settings_.rt.zeroLatencyMode));
+        limiterCombo_ = addCombo("Safety Limiter:", {"Off", "Soft Clip (0 smp)", "Brickwall (0 smp)", "Lookahead (64 smp)"},
+                                 settings_.rt.limiterMode,
+                                 [this](int idx) {
+                                     settings_.rt.limiterMode = idx;
+                                     if (idx == static_cast<int>(SafetyLimiter::Mode::Lookahead) && settings_.rt.zeroLatencyMode) {
+                                         settings_.rt.zeroLatencyMode = false;
+                                         if (zeroLatencyToggle_ != nullptr)
+                                             zeroLatencyToggle_->setToggleState(false, juce::dontSendNotification);
+                                     }
+                                     emitChange();
+                                 });
+        addSlider("Limiter Ceiling (dB):", -12.0, 0.0, 0.1, settings_.rt.limiterCeilingDb,
+                  [this](double v) { settings_.rt.limiterCeilingDb = static_cast<float>(v); emitChange(); });
+        addSlider("Master Volume (dB):", -60.0, 12.0, 0.5, settings_.rt.masterVolumeDb,
+                  [this](double v) { settings_.rt.masterVolumeDb = static_cast<float>(v); emitChange(); });
+        addToggle("Lock Master Section across Preset Changes", settings_.rt.lockMasterSection, [this](bool v) {
+            settings_.rt.lockMasterSection = v; emitChange();
+        });
         addCombo("HW Safety Buffer:", {"0 Blocks (Min Latency)", "1 Block", "2 Blocks"},
                  settings_.rt.safetyBufferBlocks, [this](int idx) { settings_.rt.safetyBufferBlocks = idx; emitChange(); });
         addToggle("Turbo MIDI (vs Authentic 31.25 kbps UART)", settings_.rt.turboMidi, [this](bool v) {
@@ -230,8 +293,12 @@ private:
                                      .getChildFile("Recordings")
                                      .getChildFile(pname + "_" + juce::Time::getCurrentTime().formatted("%Y%m%d_%H%M%S") + ".wav");
                 double sr = 48000.0;
-                if (auto *dev = br.getDeviceManager()->getCurrentAudioDevice())
-                    sr = dev->getCurrentSampleRate();
+                if (auto *curDm = br.getDeviceManager()) {
+                    if (auto *dev = curDm->getCurrentAudioDevice()) {
+                        if (dev->getCurrentSampleRate() > 0.0)
+                            sr = dev->getCurrentSampleRate();
+                    }
+                }
                 if (br.startRecordingWav(out, sr, 2))
                     recBtn->setButtonText("Stop WAV Rec");
             };
@@ -247,12 +314,28 @@ private:
             page->addAndMakeVisible(info);
         }
 
-        return page;
+        return wrapScrollable(page);
+    }
+
+    static juce::Component *wrapScrollable(juce::Component *page)
+    {
+        int maxR = 0;
+        int maxB = 0;
+        for (int i = 0; i < page->getNumChildComponents(); ++i) {
+            const auto b = page->getChildComponent(i)->getBounds();
+            maxR = std::max(maxR, b.getRight());
+            maxB = std::max(maxB, b.getBottom());
+        }
+        page->setSize(maxR + 12, maxB + 12);
+        auto *vp = new juce::Viewport();
+        vp->setScrollBarsShown(true, true);
+        vp->setViewedComponent(page, true);
+        return vp;
     }
 
     juce::Component *buildMidiTab()
     {
-        auto *page = new juce::Component();
+        auto *page = new OwnedPage();
         int y = 10;
 
         auto *pcIgn = new juce::ToggleButton("Ignore Incoming MIDI Program Changes");
@@ -271,7 +354,13 @@ private:
             chBox->addItem("Channel " + juce::String(ch), ch + 1);
         chBox->setSelectedId(settings_.rt.midiChannelFilter + 1, juce::dontSendNotification);
         chBox->setBounds(156, y, 150, 22);
-        chBox->onChange = [this, chBox]() { settings_.rt.midiChannelFilter = chBox->getSelectedId() - 1; emitChange(); };
+        chBox->onChange = [this, chBox]() {
+            const int id = chBox->getSelectedId();
+            if (id <= 0)
+                return;
+            settings_.rt.midiChannelFilter = id - 1;
+            emitChange();
+        };
         page->addAndMakeVisible(chBox);
         y += 28;
 
@@ -316,11 +405,14 @@ private:
                 return;
             fileChooser_ = std::make_unique<juce::FileChooser>("Save CC Controller Profile",
                 juce::File::getSpecialLocation(juce::File::userDocumentsDirectory), "*.oamcc");
+            const juce::Component::SafePointer<ExtendedSettingsDialog> safe(this);
             fileChooser_->launchAsync(juce::FileBrowserComponent::saveMode | juce::FileBrowserComponent::canSelectFiles,
-                [this](const juce::FileChooser &fc) {
+                [safe](const juce::FileChooser &fc) {
+                    if (safe == nullptr)
+                        return;
                     const auto f = fc.getResult();
-                    if (f != juce::File() && cb_.onSaveCcProfile)
-                        cb_.onSaveCcProfile(f);
+                    if (f != juce::File() && safe->cb_.onSaveCcProfile)
+                        safe->cb_.onSaveCcProfile(f);
                 });
         };
         page->addAndMakeVisible(saveProf);
@@ -332,11 +424,14 @@ private:
                 return;
             fileChooser_ = std::make_unique<juce::FileChooser>("Load CC Controller Profile",
                 juce::File::getSpecialLocation(juce::File::userDocumentsDirectory), "*.oamcc");
+            const juce::Component::SafePointer<ExtendedSettingsDialog> safe(this);
             fileChooser_->launchAsync(juce::FileBrowserComponent::openMode | juce::FileBrowserComponent::canSelectFiles,
-                [this](const juce::FileChooser &fc) {
+                [safe](const juce::FileChooser &fc) {
+                    if (safe == nullptr)
+                        return;
                     const auto f = fc.getResult();
-                    if (f.existsAsFile() && cb_.onLoadCcProfile)
-                        cb_.onLoadCcProfile(f);
+                    if (f.existsAsFile() && safe->cb_.onLoadCcProfile)
+                        safe->cb_.onLoadCcProfile(f);
                 });
         };
         page->addAndMakeVisible(loadProf);
@@ -375,7 +470,7 @@ private:
 
     juce::Component *buildTuningTab()
     {
-        auto *page = new juce::Component();
+        auto *page = new OwnedPage();
         int y = 10;
 
         auto addSlider = [&](const juce::String &lblTxt, double lo, double hi, double step, double val, std::function<void(double)> fn) {
@@ -411,7 +506,11 @@ private:
                 cb->addItem(items[i], i + 1);
             cb->setSelectedId(curIdx + 1, juce::dontSendNotification);
             cb->setBounds(176, y, 200, 22);
-            cb->onChange = [cb, cbFn = std::move(fn)]() { cbFn(cb->getSelectedId() - 1); };
+            cb->onChange = [cb, cbFn = std::move(fn)]() {
+                const int id = cb->getSelectedId();
+                if (id > 0)
+                    cbFn(id - 1);
+            };
             page->addAndMakeVisible(cb);
             y += 28;
         };
@@ -446,8 +545,11 @@ private:
                 if (!cbFn) return;
                 fileChooser_ = std::make_unique<juce::FileChooser>("Select Tuning File",
                     juce::File::getSpecialLocation(juce::File::userDocumentsDirectory), ext);
+                const juce::Component::SafePointer<ExtendedSettingsDialog> safe(this);
                 fileChooser_->launchAsync(juce::FileBrowserComponent::openMode | juce::FileBrowserComponent::canSelectFiles,
-                    [cbFn](const juce::FileChooser &fc) {
+                    [safe, cbFn](const juce::FileChooser &fc) {
+                        if (safe == nullptr)
+                            return;
                         const auto f = fc.getResult();
                         if (f.existsAsFile())
                             cbFn(f);
@@ -469,7 +571,7 @@ private:
 
     juce::Component *buildInterfaceTab()
     {
-        auto *page = new juce::Component();
+        auto *page = new OwnedPage();
         int y = 10;
 
         auto addToggle = [&](const juce::String &txt, bool val, std::function<void(bool)> fn) {
@@ -502,7 +604,10 @@ private:
         thBox->setSelectedId(static_cast<int>(settings_.theme) + 1, juce::dontSendNotification);
         thBox->setBounds(156, y, 160, 22);
         thBox->onChange = [this, thBox]() {
-            settings_.theme = static_cast<UiTheme>(thBox->getSelectedId() - 1);
+            const int id = thBox->getSelectedId();
+            if (id <= 0)
+                return;
+            settings_.theme = static_cast<UiTheme>(id - 1);
             emitChange();
         };
         page->addAndMakeVisible(thBox);
@@ -550,7 +655,7 @@ private:
 
     juce::Component *buildPostFxTab()
     {
-        auto *page = new juce::Component();
+        auto *page = new OwnedPage();
         int y = 10;
 
         auto *en = new juce::ToggleButton("Enable Modern Post-FX Rack (Bypassed by default for dry vintage sound)");
@@ -613,7 +718,7 @@ private:
 
     juce::Component *buildGuideTab()
     {
-        auto *page = new juce::Component();
+        auto *page = new OwnedPage();
         auto *te = new juce::TextEditor();
         te->setMultiLine(true);
         te->setReadOnly(true);
@@ -634,6 +739,12 @@ private:
         return page;
     }
 
+    // juce::Component does not delete child components; tab pages own their heap-allocated widgets.
+    struct OwnedPage final : public juce::Component
+    {
+        ~OwnedPage() override { deleteAllChildren(); }
+    };
+
     ExtendedSettings settings_;
     MidiCcMapping *midiCc_ = nullptr;
     const MtsEspClient *mts_ = nullptr;
@@ -644,6 +755,8 @@ private:
 
     juce::TextButton closeBtn_;
     juce::TabbedComponent tabs_{juce::TabbedButtonBar::TabsAtTop};
+    juce::ToggleButton *zeroLatencyToggle_ = nullptr;
+    juce::ComboBox *limiterCombo_ = nullptr;
     std::unique_ptr<juce::FileChooser> fileChooser_;
 };
 

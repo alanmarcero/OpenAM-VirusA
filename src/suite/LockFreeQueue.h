@@ -98,7 +98,8 @@ public:
     // UI/consumer thread: returns reference to latest snapshot without blocking.
     const T &read() noexcept
     {
-        const uint8_t cur = ready_.load(std::memory_order_acquire);
+        // Relaxed poll suffices when clean; exchange(acq_rel) acquires newly published data when dirty.
+        const uint8_t cur = ready_.load(std::memory_order_relaxed);
         if ((cur & kDirtyBit) != 0) {
             const uint8_t swapped = ready_.exchange(readIdx_, std::memory_order_acq_rel);
             readIdx_ = static_cast<uint8_t>(swapped & kIdxMask);
@@ -117,8 +118,8 @@ private:
     static constexpr uint8_t kDirtyBit = 0x04;
 
     std::array<T, 3> buffers_{};
-    uint8_t writeIdx_ = 0;
-    uint8_t readIdx_ = 2;
+    alignas(64) uint8_t writeIdx_ = 0;
+    alignas(64) uint8_t readIdx_ = 2;
     alignas(64) std::atomic<uint8_t> ready_{1};
 };
 

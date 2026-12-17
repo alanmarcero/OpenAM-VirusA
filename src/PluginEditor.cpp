@@ -10,31 +10,115 @@ using namespace virusa::ui;
 
 namespace {
 
+constexpr int kMinEditorW = 920;
+constexpr int kMaxEditorW = 2760;
+constexpr int kDefaultEditorW = 1440;
+constexpr int kTooltipDelayMs = 520;
+constexpr int kAuditionNote = 60;
+constexpr int kAuditionVelocity = 104;
+constexpr int kAuditionDurationMs = 450;
+
+struct TopBarPalette {
+    juce::Colour barBg;
+    juce::Colour barLine;
+    juce::Colour brandText;
+    juce::Colour btnBg;
+    juce::Colour btnActiveBg;
+    juce::Colour btnText;
+    juce::Colour btnActiveText;
+    juce::Colour btnOutline;
+    juce::Colour btnActiveOutline;
+    juce::Colour pillBg;
+    juce::Colour pillText;
+    juce::Colour panicText;
+    juce::Colour toastBg;
+    juce::Colour tooltipBg;
+    juce::Colour tooltipOutline;
+};
+
+TopBarPalette paletteForTheme(suite::UiTheme theme) {
+    if (theme == suite::UiTheme::DarkGraphite) {
+        const auto tb = suite::ToolbarTheme::forTheme(theme, col::crimsonMid);
+        return { tb.bg, tb.border, tb.ink, tb.surface, col::crimsonMid, tb.muted, tb.ink,
+                 tb.border, col::crimsonRim, juce::Colour(0xff111410), col::lcdCenter,
+                 juce::Colour(0xffff9a8b), tb.bg.withAlpha(0.94f), tb.bg, tb.border };
+    }
+    if (theme == suite::UiTheme::HighContrast) {
+        const auto tb = suite::ToolbarTheme::forTheme(theme, col::crimsonMid);
+        return { tb.bg, tb.border, tb.ink, tb.surface, tb.accent, tb.ink, juce::Colours::black,
+                 tb.border, tb.accent, juce::Colours::black, juce::Colour(0xffffff00),
+                 juce::Colour(0xffff6655), juce::Colour(0xf8000000), juce::Colours::black, tb.border };
+    }
+    return { col::topBarBg, col::topBarLine, col::inkWhite, juce::Colour(0xff1b1d24), col::crimsonMid,
+             col::inkSilver, col::inkWhite, juce::Colour(0xff2e323d), col::crimsonRim,
+             juce::Colour(0xff141812), col::lcdCenter, juce::Colour(0xffff9a8b),
+             juce::Colour(0xe814161c), juce::Colour(0xff15171c), juce::Colour(0xff3b3f4c) };
+}
+
+void setColourIfChanged(juce::Component& c, int colourId, juce::Colour desired) {
+    if (!c.isColourSpecified(colourId) || c.findColour(colourId) != desired)
+        c.setColour(colourId, desired);
+}
+
+bool hasActiveModal() {
+    auto* m = juce::ModalComponentManager::getInstanceWithoutCreating();
+    return m != nullptr && m->getNumModalComponents() > 0;
+}
+
+void clampSizeToDisplay(int& w, int& h, double ratio, const juce::Rectangle<int>& refBounds) {
+    const auto& displays = juce::Desktop::getInstance().getDisplays();
+    const auto* disp = refBounds.isEmpty() ? displays.getPrimaryDisplay()
+                                           : displays.getDisplayForRect(refBounds);
+    if (disp == nullptr)
+        disp = displays.getPrimaryDisplay();
+    if (disp == nullptr)
+        return;
+    const auto area = disp->userArea;
+    if (area.getWidth() <= 0 || area.getHeight() <= 0)
+        return;
+    const int maxW = std::max(kMinEditorW, static_cast<int>(static_cast<double>(area.getWidth()) * 0.94));
+    const int minH = juce::roundToInt(static_cast<double>(kMinEditorW) / ratio);
+    const int maxH = std::max(minH, static_cast<int>(static_cast<double>(area.getHeight()) * 0.92));
+    if (w > maxW) {
+        w = maxW;
+        h = juce::roundToInt(static_cast<double>(w) / ratio);
+    }
+    if (h > maxH) {
+        h = maxH;
+        w = std::max(kMinEditorW, juce::roundToInt(static_cast<double>(h) * ratio));
+    }
+}
+
 bool isSupportedDropFile(const juce::String& path) {
     const auto ext = juce::File(path).getFileExtension().toLowerCase();
     return ext == ".zip" || ext == ".mid" || ext == ".smf" || ext == ".bin" || ext == ".rom" || ext == ".syx";
 }
 
-bool snapshotVisualsChanged(const OpenVirusAProcessor::UiSnapshotPod& a,
-                            const OpenVirusAProcessor::UiSnapshotPod& b) noexcept {
+bool panelVisualsChanged(const OpenVirusAProcessor::UiSnapshotPod& a,
+                         const OpenVirusAProcessor::UiSnapshotPod& b) noexcept {
     if (a.ledBits != b.ledBits || a.lcdDisplayOn != b.lcdDisplayOn ||
-        a.heldNotesLo != b.heldNotesLo || a.heldNotesHi != b.heldNotesHi ||
-        a.currentBank != b.currentBank || a.currentProgram != b.currentProgram ||
-        a.booted != b.booted || a.unknownOps != b.unknownOps)
+        a.heldNotesLo != b.heldNotesLo || a.heldNotesHi != b.heldNotesHi)
         return true;
     if (std::abs(a.lfo1LedPwm - b.lfo1LedPwm) > 0.004f ||
         std::abs(a.lfo2LedPwm - b.lfo2LedPwm) > 0.004f ||
         std::abs(a.pitchBend - b.pitchBend) > 0.002f ||
-        std::abs(a.modWheel - b.modWheel) > 0.002f ||
-        std::abs(a.peakOut1L - b.peakOut1L) > 0.01f ||
-        std::abs(a.peakOut1R - b.peakOut1R) > 0.01f)
+        std::abs(a.modWheel - b.modWheel) > 0.002f)
         return true;
-    if (std::memcmp(a.lcdRaw0, b.lcdRaw0, 16) != 0 ||
-        std::memcmp(a.lcdRaw1, b.lcdRaw1, 16) != 0 ||
-        std::memcmp(a.lcdCgram, b.lcdCgram, 64) != 0 ||
-        std::strcmp(a.statusToast, b.statusToast) != 0)
-        return true;
-    return false;
+    return std::memcmp(a.lcdRaw0, b.lcdRaw0, 16) != 0 ||
+           std::memcmp(a.lcdRaw1, b.lcdRaw1, 16) != 0 ||
+           std::memcmp(a.lcdCgram, b.lcdCgram, 64) != 0;
+}
+
+bool siliconVisualsChanged(const OpenVirusAProcessor::UiSnapshotPod& a,
+                           const OpenVirusAProcessor::UiSnapshotPod& b) noexcept {
+    return a.essiFrames != b.essiFrames || a.dspPc != b.dspPc || a.mcuPc != b.mcuPc ||
+           a.romValid != b.romValid || a.romOfficial != b.romOfficial || a.romCrc32 != b.romCrc32 ||
+           std::abs(a.peakOut2L - b.peakOut2L) > 0.01f ||
+           std::abs(a.peakOut2R - b.peakOut2R) > 0.01f ||
+           std::abs(a.peakOut3L - b.peakOut3L) > 0.01f ||
+           std::abs(a.peakOut3R - b.peakOut3R) > 0.01f ||
+           std::abs(a.cpuLoadPct - b.cpuLoadPct) > 0.05f ||
+           std::strncmp(a.romLabel, b.romLabel, sizeof(a.romLabel)) != 0;
 }
 
 } // namespace
@@ -44,8 +128,10 @@ OpenVirusAEditor::OpenVirusAEditor(OpenVirusAProcessor& proc)
       proc_(proc),
       panel_(proc, look_),
       deepDrawer_(proc, look_),
-      siliconDrawer_(proc, look_) {
+      siliconDrawer_(look_) {
     setLookAndFeel(&look_);
+    setTitle("OpenAM-VirusA");
+    setDescription("Hardware-emulated Access Virus A Keyboard (OS 2.80)");
     setWantsKeyboardFocus(true);
 
     addAndMakeVisible(panel_);
@@ -61,35 +147,27 @@ OpenVirusAEditor::OpenVirusAEditor(OpenVirusAProcessor& proc)
     setResizable(true, true);
     updateConstrainerForDrawer();
 
-    int initW = proc_.savedEditorWidth();
-    if (initW < 920 || initW > 2760)
-        initW = 1440; // ~0.78x of canonical 1840x760 panoramic hero
     const int baseH = kHeroH + (drawerMode_ != 0 ? kDrawerH : 0);
-    int initH = juce::roundToInt(static_cast<double>(initW) * static_cast<double>(baseH) / static_cast<double>(kCanvasW));
-
-    if (const auto* disp = juce::Desktop::getInstance().getDisplays().getPrimaryDisplay()) {
-        const auto area = disp->userArea;
-        const int maxW = std::max(920, static_cast<int>(area.getWidth() * 0.94));
-        const int maxH = std::max(380, static_cast<int>(area.getHeight() * 0.92));
-        if (initW > maxW) {
-            initW = maxW;
-            initH = juce::roundToInt(static_cast<double>(initW) * static_cast<double>(baseH) / static_cast<double>(kCanvasW));
-        }
-        if (initH > maxH) {
-            initH = maxH;
-            initW = juce::roundToInt(static_cast<double>(initH) * static_cast<double>(kCanvasW) / static_cast<double>(baseH));
-        }
-    }
+    const double ratio = static_cast<double>(kCanvasW) / static_cast<double>(baseH);
+    int initW = proc_.savedEditorWidth();
+    const int savedH = proc_.savedEditorHeight();
+    if (initW <= 0 && savedH > 0)
+        initW = juce::roundToInt(static_cast<double>(savedH) * ratio);
+    if (initW <= 0)
+        initW = kDefaultEditorW; // ~0.78x of canonical 1840x760 panoramic hero
+    initW = std::clamp(initW, kMinEditorW, kMaxEditorW);
+    int initH = juce::roundToInt(static_cast<double>(initW) / ratio);
+    clampSizeToDisplay(initW, initH, ratio, {});
 
     suppressingSizeSave_ = true;
     setSize(initW, initH);
     suppressingSizeSave_ = false;
 
-    const auto& ext = proc_.getExtendedSettings();
-    panel_.setQwertyEnabled(ext.qwertyCaptureEnabled);
-    panel_.setScrollWheelEnabled(ext.scrollWheelEnabled);
+    applyUiPreferences(proc_.getExtendedSettings());
     lastSnap_ = proc_.getUiSnapshot();
     panel_.setSnapshot(lastSnap_);
+    if (drawerMode_ == 2)
+        siliconDrawer_.setSnapshot(lastSnap_);
     updateTopBarState();
 
     startTimerHz(30);
@@ -97,25 +175,72 @@ OpenVirusAEditor::OpenVirusAEditor(OpenVirusAProcessor& proc)
 
 OpenVirusAEditor::~OpenVirusAEditor() {
     stopTimer();
+    stopAutoAudition();
     juce::PopupMenu::dismissAllActiveMenus();
     activeChooser_.reset();
     browserOverlay_.reset();
     settingsOverlay_.reset();
+    tooltipWindow_.reset();
     panel_.releaseAllPerformanceInputs();
     setLookAndFeel(nullptr);
 }
 
+void OpenVirusAEditor::applyUiPreferences(const suite::ExtendedSettings& settings) {
+    panel_.setQwertyEnabled(settings.qwertyCaptureEnabled);
+    panel_.setScrollWheelEnabled(settings.scrollWheelEnabled);
+    if (settings.tooltipsEnabled && tooltipWindow_ == nullptr)
+        tooltipWindow_ = std::make_unique<juce::TooltipWindow>(this, kTooltipDelayMs);
+    if (!settings.tooltipsEnabled)
+        tooltipWindow_.reset();
+
+    const auto toolbarTheme = suite::ToolbarTheme::forTheme(settings.theme, col::crimsonMid);
+    if (browserOverlay_ != nullptr)
+        browserOverlay_->setTheme(toolbarTheme);
+    if (settingsOverlay_ != nullptr)
+        settingsOverlay_->setTheme(toolbarTheme);
+    if (settings.theme != uiTheme_) {
+        uiTheme_ = settings.theme;
+        applyTopBarTheme();
+        repaint();
+    }
+}
+
+void OpenVirusAEditor::applyTopBarTheme() {
+    for (size_t i = 0; i < bankBtns_.size(); ++i)
+        styleBarButton(bankBtns_[i], bankBtns_[i].getButtonText(), bankBtns_[i].getTooltip(),
+                       static_cast<int>(i) == lastBankUi_);
+    juce::TextButton* const buttons[] = {
+        &prevBtn_, &nextBtn_, &patchPill_, &loadRomBtn_, &importSyxBtn_, &saveSyxBtn_,
+        &demoBtn_, &abBtn_, &undoBtn_, &redoBtn_, &settingsBtn_, &panicBtn_
+    };
+    for (auto* b : buttons)
+        styleBarButton(*b, b->getButtonText(), b->getTooltip(), false);
+    styleBarButton(deepBtn_, deepBtn_.getButtonText(), deepBtn_.getTooltip(), drawerMode_ == 1);
+    styleBarButton(siliconBtn_, siliconBtn_.getButtonText(), siliconBtn_.getTooltip(), drawerMode_ == 2);
+
+    const auto pal = paletteForTheme(uiTheme_);
+    setColourIfChanged(patchPill_, juce::TextButton::buttonColourId, pal.pillBg);
+    setColourIfChanged(patchPill_, juce::TextButton::textColourOffId, pal.pillText);
+    setColourIfChanged(panicBtn_, juce::TextButton::textColourOffId, pal.panicText);
+    look_.setColour(juce::TooltipWindow::backgroundColourId, pal.tooltipBg);
+    look_.setColour(juce::TooltipWindow::textColourId, pal.brandText);
+    look_.setColour(juce::TooltipWindow::outlineColourId, pal.tooltipOutline);
+}
+
 void OpenVirusAEditor::styleBarButton(juce::TextButton& b, const juce::String& text,
                                       const juce::String& tip, bool active) {
-    b.setButtonText(text);
-    b.setTooltip(tip);
+    if (b.getButtonText() != text)
+        b.setButtonText(text);
+    if (b.getTooltip() != tip)
+        b.setTooltip(tip);
     b.setWantsKeyboardFocus(false);
     b.setConnectedEdges(0);
-    b.setColour(juce::TextButton::buttonColourId, active ? col::crimsonMid : juce::Colour(0xff1b1d24));
-    b.setColour(juce::TextButton::buttonOnColourId, col::crimsonMid);
-    b.setColour(juce::TextButton::textColourOffId, active ? col::inkWhite : col::inkSilver);
-    b.setColour(juce::TextButton::textColourOnId, col::inkWhite);
-    b.setColour(juce::ComboBox::outlineColourId, active ? col::crimsonRim : juce::Colour(0xff2e323d));
+    const auto pal = paletteForTheme(uiTheme_);
+    setColourIfChanged(b, juce::TextButton::buttonColourId, active ? pal.btnActiveBg : pal.btnBg);
+    setColourIfChanged(b, juce::TextButton::buttonOnColourId, pal.btnActiveBg);
+    setColourIfChanged(b, juce::TextButton::textColourOffId, active ? pal.btnActiveText : pal.btnText);
+    setColourIfChanged(b, juce::TextButton::textColourOnId, pal.btnActiveText);
+    setColourIfChanged(b, juce::ComboBox::outlineColourId, active ? pal.btnActiveOutline : pal.btnOutline);
 }
 
 void OpenVirusAEditor::configureTopBar() {
@@ -131,6 +256,8 @@ void OpenVirusAEditor::configureTopBar() {
 
     styleBarButton(prevBtn_, "<", "Previous patch (hold to repeat)");
     styleBarButton(nextBtn_, ">", "Next patch (hold to repeat)");
+    prevBtn_.setTitle("Previous Patch");
+    nextBtn_.setTitle("Next Patch");
     prevBtn_.onClick = [this]() { stepProgram(-1); };
     nextBtn_.onClick = [this]() { stepProgram(1); };
     prevBtn_.onWheel = [this](int d) { stepProgram(-d); };
@@ -169,10 +296,12 @@ void OpenVirusAEditor::configureTopBar() {
     addAndMakeVisible(abBtn_);
 
     styleBarButton(undoBtn_, "UNDO", "Undo last patch edit");
+    undoBtn_.setEnabled(false);
     undoBtn_.onClick = [this]() { (void)proc_.performUndo(); updateTopBarState(); };
     addAndMakeVisible(undoBtn_);
 
     styleBarButton(redoBtn_, "REDO", "Redo last patch edit");
+    redoBtn_.setEnabled(false);
     redoBtn_.onClick = [this]() { (void)proc_.performRedo(); updateTopBarState(); };
     addAndMakeVisible(redoBtn_);
 
@@ -191,6 +320,7 @@ void OpenVirusAEditor::configureTopBar() {
     styleBarButton(panicBtn_, "PANIC", "All Notes Off & reset controllers (Esc)");
     panicBtn_.setColour(juce::TextButton::textColourOffId, juce::Colour(0xffff9a8b));
     panicBtn_.onClick = [this]() {
+        stopAutoAudition();
         panel_.releaseAllPerformanceInputs();
         proc_.uiPanic();
     };
@@ -200,11 +330,9 @@ void OpenVirusAEditor::configureTopBar() {
 void OpenVirusAEditor::updateConstrainerForDrawer() {
     const int baseH = kHeroH + (drawerMode_ != 0 ? kDrawerH : 0);
     const double ratio = static_cast<double>(kCanvasW) / static_cast<double>(baseH);
-    const int minW = 920;
-    const int minH = juce::roundToInt(static_cast<double>(minW) / ratio);
-    const int maxW = 2760;
-    const int maxH = juce::roundToInt(static_cast<double>(maxW) / ratio);
-    setResizeLimits(minW, minH, maxW, maxH);
+    const int minH = juce::roundToInt(static_cast<double>(kMinEditorW) / ratio);
+    const int maxH = juce::roundToInt(static_cast<double>(kMaxEditorW) / ratio);
+    setResizeLimits(kMinEditorW, minH, kMaxEditorW, maxH);
     if (auto* c = getConstrainer())
         c->setFixedAspectRatio(ratio);
 }
@@ -216,11 +344,16 @@ void OpenVirusAEditor::setDrawerMode(int mode, bool resizeWindow) {
     proc_.siliconOpen.store(clamped == 2, std::memory_order_relaxed);
     deepDrawer_.setVisible(clamped == 1);
     siliconDrawer_.setVisible(clamped == 2);
+    if (clamped == 2)
+        siliconDrawer_.setSnapshot(lastSnap_);
     updateConstrainerForDrawer();
     if (resizeWindow && getWidth() > 0) {
         const int baseH = kHeroH + (clamped != 0 ? kDrawerH : 0);
-        const int nextH = juce::roundToInt(static_cast<double>(getWidth()) * static_cast<double>(baseH) / static_cast<double>(kCanvasW));
-        setSize(getWidth(), nextH);
+        const double ratio = static_cast<double>(kCanvasW) / static_cast<double>(baseH);
+        int nextW = std::clamp(getWidth(), kMinEditorW, kMaxEditorW);
+        int nextH = juce::roundToInt(static_cast<double>(nextW) / ratio);
+        clampSizeToDisplay(nextW, nextH, ratio, isShowing() ? getScreenBounds() : juce::Rectangle<int>());
+        setSize(nextW, nextH);
     }
     if (!resizeWindow)
         resized();
@@ -230,6 +363,8 @@ void OpenVirusAEditor::setDrawerMode(int mode, bool resizeWindow) {
 void OpenVirusAEditor::resized() {
     const int w = getWidth();
     const int h = getHeight();
+    if (w <= 0 || h <= 0)
+        return;
     const int baseH = kHeroH + (drawerMode_ != 0 ? kDrawerH : 0);
     const float sy = static_cast<float>(h) / static_cast<float>(baseH);
     const int barH = std::max(26, juce::roundToInt(static_cast<float>(kTopBarH) * sy));
@@ -291,26 +426,27 @@ void OpenVirusAEditor::resized() {
     if (settingsOverlay_ != nullptr && settingsOverlay_->isVisible())
         settingsOverlay_->setBounds(getLocalBounds().withTrimmedTop(barH).reduced(36, 18));
 
-    if (!suppressingSizeSave_ && w >= 920)
+    if (!suppressingSizeSave_ && w >= kMinEditorW)
         proc_.setSavedEditorSize(w, h);
 }
 
 void OpenVirusAEditor::paint(juce::Graphics& g) {
     const int baseH = kHeroH + (drawerMode_ != 0 ? kDrawerH : 0);
     const int barH = std::max(26, juce::roundToInt(static_cast<float>(getHeight()) * static_cast<float>(kTopBarH) / static_cast<float>(baseH)));
+    const auto pal = paletteForTheme(uiTheme_);
 
-    g.setColour(col::topBarBg);
+    g.setColour(pal.barBg);
     g.fillRect(0, 0, getWidth(), barH);
     g.setColour(juce::Colours::white.withAlpha(0.06f));
     g.fillRect(0, 0, getWidth(), 1);
-    g.setColour(col::topBarLine);
+    g.setColour(pal.barLine);
     g.fillRect(0, barH - 1, getWidth(), 1);
 
     // Subtle studio brand pill on far left of top bar.
     const float cy = static_cast<float>(barH) * 0.5f;
-    g.setColour(col::crimsonMid);
+    g.setColour(pal.btnActiveBg);
     g.fillEllipse(14.0f, cy - 4.0f, 8.0f, 8.0f);
-    g.setColour(col::inkWhite);
+    g.setColour(pal.brandText);
     g.setFont(look_.fontSemi(std::clamp(static_cast<float>(barH) * 0.42f, 11.0f, 14.5f), 0.08f));
     g.drawText("OpenAM-VirusA", juce::Rectangle<int>(28, 0, 148, barH),
                juce::Justification::centredLeft, false);
@@ -341,11 +477,12 @@ void OpenVirusAEditor::paintOverChildren(juce::Graphics& g) {
     const int tw = std::clamp(static_cast<int>(msg.length()) * 7 + 28, 160, 420);
     const auto r = juce::Rectangle<float>(static_cast<float>(tw), 26.0f)
                        .withCentre({ static_cast<float>(getWidth()) * 0.5f, 52.0f });
-    g.setColour(juce::Colour(0xe814161c));
+    const auto pal = paletteForTheme(uiTheme_);
+    g.setColour(pal.toastBg);
     g.fillRoundedRectangle(r, 5.0f);
-    g.setColour(col::crimsonMid);
+    g.setColour(pal.btnActiveBg);
     g.drawRoundedRectangle(r, 5.0f, 1.2f);
-    g.setColour(col::inkWhite);
+    g.setColour(pal.brandText);
     g.setFont(f);
     g.drawText(msg, r.toNearestInt(), juce::Justification::centred, false);
 }
@@ -358,17 +495,23 @@ void OpenVirusAEditor::updateTopBarState() {
     const bool canU = proc_.canUndo();
     const bool canR = proc_.canRedo();
 
-    if (bank != lastBankUi_) {
+    const bool bankChanged = (bank != lastBankUi_);
+    if (bankChanged) {
         for (size_t i = 0; i < bankBtns_.size(); ++i)
             styleBarButton(bankBtns_[i], bankBtns_[i].getButtonText(), bankBtns_[i].getTooltip(),
                            static_cast<int>(i) == bank);
         lastBankUi_ = bank;
     }
-    if (bank != lastBankUi_ || prog != lastProgUi_ || dirty != lastDirtyUi_ || lastProgUi_ < 0) {
+    const bool nameChanged = (lastSnap_.booted != lastBootedUi_) ||
+                             (std::memcmp(lastPatchName_.data(), lastSnap_.editBuffer + 240, lastPatchName_.size()) != 0);
+    if (bankChanged || prog != lastProgUi_ || dirty != lastDirtyUi_ || lastProgUi_ < 0 || nameChanged) {
         const auto name = proc_.currentPatchDisplayName() + (dirty ? " *" : "");
-        patchPill_.setButtonText(name);
+        if (patchPill_.getButtonText() != name)
+            patchPill_.setButtonText(name);
         lastProgUi_ = prog;
         lastDirtyUi_ = dirty;
+        lastBootedUi_ = lastSnap_.booted;
+        std::memcpy(lastPatchName_.data(), lastSnap_.editBuffer + 240, lastPatchName_.size());
     }
     if (ab != lastAbSlot_) {
         abBtn_.setButtonText(ab == 0 ? "A | b" : "a | B");
@@ -382,12 +525,48 @@ void OpenVirusAEditor::updateTopBarState() {
         redoBtn_.setEnabled(canR);
         lastCanRedo_ = canR;
     }
-    styleBarButton(deepBtn_, "DEEP EDIT", deepBtn_.getTooltip(), drawerMode_ == 1);
-    styleBarButton(siliconBtn_, "SILICON", siliconBtn_.getTooltip(), drawerMode_ == 2);
+    if (drawerMode_ != lastDrawerModeUi_) {
+        styleBarButton(deepBtn_, "DEEP EDIT", deepBtn_.getTooltip(), drawerMode_ == 1);
+        styleBarButton(siliconBtn_, "SILICON", siliconBtn_.getTooltip(), drawerMode_ == 2);
+        lastDrawerModeUi_ = drawerMode_;
+    }
+}
+
+bool OpenVirusAEditor::hasActiveOverlayOrModal() const {
+    if (browserOverlay_ != nullptr && browserOverlay_->isVisible())
+        return true;
+    if (settingsOverlay_ != nullptr && settingsOverlay_->isVisible())
+        return true;
+    return hasActiveModal();
+}
+
+void OpenVirusAEditor::triggerAutoAudition() {
+    if (auditionNoteActive_)
+        proc_.uiNoteOff(kAuditionNote);
+    const uint64_t gen = ++auditionGen_;
+    auditionNoteActive_ = true;
+    proc_.uiNoteOn(kAuditionNote, kAuditionVelocity);
+
+    auto safe = juce::Component::SafePointer<OpenVirusAEditor>(this);
+    juce::Timer::callAfterDelay(kAuditionDurationMs, [safe, gen]() {
+        if (safe == nullptr || safe->auditionGen_ != gen || !safe->auditionNoteActive_)
+            return;
+        safe->auditionNoteActive_ = false;
+        safe->proc_.uiNoteOff(kAuditionNote);
+    });
+}
+
+void OpenVirusAEditor::stopAutoAudition() {
+    ++auditionGen_;
+    if (!auditionNoteActive_)
+        return;
+    auditionNoteActive_ = false;
+    proc_.uiNoteOff(kAuditionNote);
 }
 
 void OpenVirusAEditor::timerCallback() {
-    panel_.pollLiveQwerty();
+    if (!hasActiveOverlayOrModal())
+        panel_.pollLiveQwerty();
 
     // Hold-to-repeat support for < and > patch steppers.
     const int heldDir = prevBtn_.isDown() ? -1 : (nextBtn_.isDown() ? 1 : 0);
@@ -408,16 +587,28 @@ void OpenVirusAEditor::timerCallback() {
     }
 
     const auto snap = proc_.getUiSnapshot();
-    const bool changed = snapshotVisualsChanged(lastSnap_, snap);
-    if (changed) {
-        const bool toastChanged = (std::strcmp(lastSnap_.statusToast, snap.statusToast) != 0);
-        const bool meterChanged = (std::abs(lastSnap_.peakOut1L - snap.peakOut1L) > 0.01f ||
-                                   std::abs(lastSnap_.peakOut1R - snap.peakOut1R) > 0.01f);
+    const bool panelChanged = panelVisualsChanged(lastSnap_, snap);
+    const bool meterChanged = (std::abs(lastSnap_.peakOut1L - snap.peakOut1L) > 0.01f ||
+                               std::abs(lastSnap_.peakOut1R - snap.peakOut1R) > 0.01f);
+    const bool toastChanged = (std::strncmp(lastSnap_.statusToast, snap.statusToast, sizeof(snap.statusToast)) != 0);
+    const bool nameChanged = (std::memcmp(lastSnap_.editBuffer + 240, snap.editBuffer + 240, lastPatchName_.size()) != 0);
+    const bool metaChanged = (lastSnap_.currentBank != snap.currentBank ||
+                              lastSnap_.currentProgram != snap.currentProgram ||
+                              lastSnap_.booted != snap.booted ||
+                              lastSnap_.unknownOps != snap.unknownOps);
+    const bool editChanged = (drawerMode_ == 1) &&
+                             (std::memcmp(lastSnap_.editBuffer, snap.editBuffer, sizeof(snap.editBuffer)) != 0 ||
+                              std::memcmp(lastSnap_.globalBuffer, snap.globalBuffer, sizeof(snap.globalBuffer)) != 0 ||
+                              lastSnap_.multiPart0OutSel != snap.multiPart0OutSel);
+    const bool siliconChanged = (drawerMode_ == 2) &&
+                                (panelChanged || metaChanged || siliconVisualsChanged(lastSnap_, snap));
+    if (panelChanged || meterChanged || toastChanged || nameChanged || metaChanged || editChanged || siliconChanged) {
         lastSnap_ = snap;
-        panel_.setSnapshot(snap);
-        if (drawerMode_ == 2)
+        if (panelChanged)
+            panel_.setSnapshot(snap);
+        if (siliconChanged)
             siliconDrawer_.setSnapshot(snap);
-        if (drawerMode_ == 1)
+        if (drawerMode_ == 1 && (editChanged || metaChanged))
             deepDrawer_.refreshValues();
         if (meterChanged)
             repaint(meterRect_.expanded(2));
@@ -433,19 +624,42 @@ void OpenVirusAEditor::stepProgram(int delta) {
     proc_.uiSelectBankProgram(bank, prog);
 }
 
+void OpenVirusAEditor::focusLost(FocusChangeType) {
+    if (!hasKeyboardFocus(true))
+        panel_.releaseAllPerformanceInputs();
+}
+
 bool OpenVirusAEditor::keyPressed(const juce::KeyPress& key) {
     if (key == juce::KeyPress::escapeKey) {
+        if (hasActiveModal())
+            return false;
         if (browserOverlay_ != nullptr && browserOverlay_->isVisible()) {
+            stopAutoAudition();
             browserOverlay_->setVisible(false);
+            if (isShowing())
+                grabKeyboardFocus();
             return true;
         }
         if (settingsOverlay_ != nullptr && settingsOverlay_->isVisible()) {
             settingsOverlay_->setVisible(false);
+            if (isShowing())
+                grabKeyboardFocus();
             return true;
         }
+        stopAutoAudition();
         panel_.releaseAllPerformanceInputs();
         proc_.uiPanic();
         return true;
+    }
+    if (isTextEditorFocused() || hasActiveOverlayOrModal())
+        return false;
+    const auto mods = key.getModifiers();
+    const int code = key.getKeyCode();
+    if (mods.isCommandDown() && !mods.isAltDown() && (code == 'Z' || code == 'z')) {
+        const bool ok = mods.isShiftDown() ? proc_.performRedo() : proc_.performUndo();
+        if (ok)
+            updateTopBarState();
+        return ok;
     }
     return panel_.keyPressed(key);
 }
@@ -459,17 +673,25 @@ bool OpenVirusAEditor::isInterestedInFileDrag(const juce::StringArray& files) {
 }
 
 void OpenVirusAEditor::filesDropped(const juce::StringArray& files, int, int) {
+    bool updated = false;
     for (const auto& path : files) {
         const juce::File f(path);
         const auto ext = f.getFileExtension().toLowerCase();
         if (ext == ".syx") {
-            (void)proc_.importSysexFromFile(f);
+            if (proc_.importSysexFromFile(f))
+                updated = true;
             continue;
         }
         if (ext == ".zip" || ext == ".mid" || ext == ".smf" || ext == ".bin" || ext == ".rom") {
-            (void)proc_.loadRomFromFile(f, true);
+            if (proc_.loadRomFromFile(f, true))
+                updated = true;
             break;
         }
+    }
+    if (updated) {
+        if (browserOverlay_ != nullptr)
+            browserOverlay_->reload();
+        updateTopBarState();
     }
 }
 
@@ -477,15 +699,23 @@ void OpenVirusAEditor::togglePatchBrowser() {
     if (settingsOverlay_ != nullptr)
         settingsOverlay_->setVisible(false);
     if (browserOverlay_ != nullptr && browserOverlay_->isVisible()) {
+        stopAutoAudition();
         browserOverlay_->setVisible(false);
+        if (isShowing())
+            grabKeyboardFocus();
         return;
     }
+    panel_.releaseAllPerformanceInputs();
     proc_.rebuildPatchManagerBanks();
     suite::PatchBrowserComponent::Callbacks cb;
     cb.onLoadPatch = [this](const suite::PatchRecord& rec) { (void)proc_.loadPatchRecord(rec); };
-    cb.onAutoAudition = [this]() { proc_.uiNoteOn(60, 104); };
-    cb.onSavePatch = [this](const juce::String& name, const juce::String&) {
-        (void)proc_.saveCurrentPatchToUserBank(name, "user_User");
+    cb.onAutoAudition = [this]() { triggerAutoAudition(); };
+    cb.onStopAudition = [this]() { stopAutoAudition(); };
+    cb.onSavePatch = [this](const juce::String& name, const juce::String& category) {
+        const auto selBank = (browserOverlay_ != nullptr) ? browserOverlay_->selectedBankId() : juce::String();
+        const auto bankId = selBank.startsWith("user_") ? selBank : juce::String("user_User");
+        if (proc_.saveCurrentPatchToUserBank(name, bankId, category) && browserOverlay_ != nullptr)
+            browserOverlay_->reload();
     };
     cb.onSavePatchAs = cb.onSavePatch;
     cb.onRevertPatch = [this]() { proc_.revertToSavedPatch(); };
@@ -495,29 +725,39 @@ void OpenVirusAEditor::togglePatchBrowser() {
     cb.onPastePatch = [this]() { (void)proc_.pastePatchFromClipboard(); };
     cb.onImportFiles = [this]() { promptImportSysex(); };
     cb.onExportSyx = [this]() { promptExportSysex(); };
+    cb.onExportZip = [this]() { promptExportZip(); };
     cb.onCreateUserBank = [this](const juce::String& n) { (void)proc_.createUserPatchBank(n); };
     cb.onRenameUserBank = [this](const juce::String& id, const juce::String& n) { (void)proc_.renameUserPatchBank(id, n); };
     cb.onDuplicateUserBank = [this](const juce::String& id) { (void)proc_.duplicateUserPatchBank(id); };
     cb.onDeleteUserBank = [this](const juce::String& id) { (void)proc_.deleteUserPatchBank(id); };
     cb.onClose = [this]() {
+        stopAutoAudition();
         if (browserOverlay_ != nullptr)
             browserOverlay_->setVisible(false);
+        if (isShowing())
+            grabKeyboardFocus();
     };
 
     browserOverlay_ = std::make_unique<suite::PatchBrowserComponent>(proc_.patchManager(), std::move(cb));
-    browserOverlay_->setTheme(suite::ToolbarTheme::forTheme(proc_.getExtendedSettings().theme, col::crimsonMid));
+    browserOverlay_->setWantsKeyboardFocus(true);
+    browserOverlay_->setTheme(suite::ToolbarTheme::forTheme(uiTheme_, col::crimsonMid));
     addAndMakeVisible(*browserOverlay_);
     resized();
     browserOverlay_->toFront(true);
 }
 
 void OpenVirusAEditor::toggleSettingsDialog() {
-    if (browserOverlay_ != nullptr)
+    if (browserOverlay_ != nullptr && browserOverlay_->isVisible()) {
+        stopAutoAudition();
         browserOverlay_->setVisible(false);
+    }
     if (settingsOverlay_ != nullptr && settingsOverlay_->isVisible()) {
         settingsOverlay_->setVisible(false);
+        if (isShowing())
+            grabKeyboardFocus();
         return;
     }
+    panel_.releaseAllPerformanceInputs();
     auto hw = proc_.buildHardwareRomInfo();
     hw.onBrowseRom = [this]() { promptLoadRom(); };
     hw.onBackupNvram = [this]() { promptBackupNvram(); };
@@ -526,17 +766,19 @@ void OpenVirusAEditor::toggleSettingsDialog() {
     suite::ExtendedSettingsDialog::Callbacks cb;
     cb.onSettingsChanged = [this](const suite::ExtendedSettings& next) {
         proc_.applyExtendedSettings(next);
-        panel_.setQwertyEnabled(next.qwertyCaptureEnabled);
-        panel_.setScrollWheelEnabled(next.scrollWheelEnabled);
+        applyUiPreferences(next);
     };
     cb.onSaveDefaults = [this]() { proc_.getExtendedSettings().saveDefaults("OpenAM-VirusA"); };
     cb.onClose = [this]() {
         if (settingsOverlay_ != nullptr)
             settingsOverlay_->setVisible(false);
+        if (isShowing())
+            grabKeyboardFocus();
     };
 
     settingsOverlay_ = std::make_unique<suite::ExtendedSettingsDialog>(
         proc_.getExtendedSettings(), &proc_.midiCc(), &proc_.mtsClient(), hw, std::move(cb), "OpenAM-VirusA");
+    settingsOverlay_->setTheme(suite::ToolbarTheme::forTheme(uiTheme_, col::crimsonMid));
     addAndMakeVisible(*settingsOverlay_);
     resized();
     settingsOverlay_->toFront(true);
@@ -553,8 +795,11 @@ void OpenVirusAEditor::promptLoadRom() {
                                     if (safe == nullptr)
                                         return;
                                     const auto f = fc.getResult();
-                                    if (f.existsAsFile())
-                                        (void)safe->proc_.loadRomFromFile(f, true);
+                                    if (f.existsAsFile() && safe->proc_.loadRomFromFile(f, true)) {
+                                        if (safe->browserOverlay_ != nullptr)
+                                            safe->browserOverlay_->reload();
+                                        safe->updateTopBarState();
+                                    }
                                 });
 }
 
@@ -569,8 +814,11 @@ void OpenVirusAEditor::promptImportSysex() {
                                     if (safe == nullptr)
                                         return;
                                     const auto f = fc.getResult();
-                                    if (f.existsAsFile())
-                                        (void)safe->proc_.importSysexFromFile(f);
+                                    if (f.existsAsFile() && safe->proc_.importSysexFromFile(f)) {
+                                        if (safe->browserOverlay_ != nullptr)
+                                            safe->browserOverlay_->reload();
+                                        safe->updateTopBarState();
+                                    }
                                 });
 }
 
@@ -587,6 +835,25 @@ void OpenVirusAEditor::promptExportSysex() {
                                     const auto f = fc.getResult();
                                     if (f != juce::File())
                                         (void)safe->proc_.exportSingleSysex(f);
+                                });
+}
+
+void OpenVirusAEditor::promptExportZip() {
+    activeChooser_ = std::make_unique<juce::FileChooser>(
+        "Export Access Virus A Patch Bank (.zip)",
+        juce::File::getSpecialLocation(juce::File::userDocumentsDirectory).getChildFile("virusa-bank.zip"),
+        "*.zip");
+    auto safe = juce::Component::SafePointer<OpenVirusAEditor>(this);
+    activeChooser_->launchAsync(juce::FileBrowserComponent::saveMode | juce::FileBrowserComponent::canSelectFiles,
+                                [safe](const juce::FileChooser& fc) {
+                                    if (safe == nullptr)
+                                        return;
+                                    auto f = fc.getResult();
+                                    if (f == juce::File())
+                                        return;
+                                    if (!f.hasFileExtension(".zip"))
+                                        f = f.withFileExtension(".zip");
+                                    (void)safe->proc_.exportPatchPackZip(f);
                                 });
 }
 
@@ -617,7 +884,10 @@ void OpenVirusAEditor::promptRestoreNvram() {
                                     if (safe == nullptr)
                                         return;
                                     const auto f = fc.getResult();
-                                    if (f.existsAsFile())
-                                        (void)safe->proc_.importNvramBackup(f);
+                                    if (f.existsAsFile() && safe->proc_.importNvramBackup(f)) {
+                                        if (safe->browserOverlay_ != nullptr)
+                                            safe->browserOverlay_->reload();
+                                        safe->updateTopBarState();
+                                    }
                                 });
 }

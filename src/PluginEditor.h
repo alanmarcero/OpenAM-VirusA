@@ -10,6 +10,7 @@
 #include "ui/VirusAPanel.h"
 
 #include <array>
+#include <cstdint>
 #include <memory>
 
 class OpenVirusAEditor final : public juce::AudioProcessorEditor,
@@ -23,6 +24,7 @@ public:
     void paintOverChildren(juce::Graphics& g) override;
     void resized() override;
     bool keyPressed(const juce::KeyPress& key) override;
+    void focusLost(FocusChangeType cause) override;
 
     bool isInterestedInFileDrag(const juce::StringArray& files) override;
     void filesDropped(const juce::StringArray& files, int x, int y) override;
@@ -35,6 +37,7 @@ public:
         lastSnap_ = snap;
         repaint();
     }
+    void applyUiPreferences(const suite::ExtendedSettings& settings);
 
     virusa::ui::VirusAPanel& panel() noexcept { return panel_; }
     virusa::ui::VirusADeepDrawer& deepDrawer() noexcept { return deepDrawer_; }
@@ -57,13 +60,18 @@ private:
 
     void timerCallback() override;
     void configureTopBar();
+    void applyTopBarTheme();
     void updateTopBarState();
+    bool hasActiveOverlayOrModal() const;
+    void triggerAutoAudition();
+    void stopAutoAudition();
     void stepProgram(int delta);
     void togglePatchBrowser();
     void toggleSettingsDialog();
     void promptLoadRom();
     void promptImportSysex();
     void promptExportSysex();
+    void promptExportZip();
     void promptBackupNvram();
     void promptRestoreNvram();
     void updateConstrainerForDrawer();
@@ -78,6 +86,7 @@ private:
     std::unique_ptr<suite::PatchBrowserComponent> browserOverlay_;
     std::unique_ptr<suite::ExtendedSettingsDialog> settingsOverlay_;
     std::unique_ptr<juce::FileChooser> activeChooser_;
+    std::unique_ptr<juce::TooltipWindow> tooltipWindow_;
 
     std::array<juce::TextButton, 5> bankBtns_;
     TopBarButton prevBtn_;
@@ -97,13 +106,19 @@ private:
 
     juce::Rectangle<int> meterRect_;
     OpenVirusAProcessor::UiSnapshotPod lastSnap_{};
+    suite::UiTheme uiTheme_ = suite::UiTheme::Original;
     int drawerMode_ = 0;
+    int lastDrawerModeUi_ = -1;
     int lastBankUi_ = -1;
     int lastProgUi_ = -1;
     int lastAbSlot_ = -1;
     bool lastDirtyUi_ = false;
+    bool lastBootedUi_ = false;
     bool lastCanUndo_ = false;
     bool lastCanRedo_ = false;
+    std::array<uint8_t, 10> lastPatchName_{};
+    uint64_t auditionGen_ = 0;
+    bool auditionNoteActive_ = false;
     bool suppressingSizeSave_ = false;
     int repeatDir_ = 0;
     int repeatTicks_ = 0;

@@ -3,8 +3,10 @@
 
 #include <juce_audio_devices/juce_audio_devices.h>
 #include <juce_audio_formats/juce_audio_formats.h>
+#include <algorithm>
 #include <atomic>
 #include <cmath>
+#include <cstdint>
 #include <mutex>
 
 namespace suite
@@ -83,7 +85,7 @@ public:
         if (dev == nullptr)
             return 0.0;
         const double sr = dev->getCurrentSampleRate();
-        if (sr <= 0.0)
+        if (!std::isfinite(sr) || sr <= 0.0)
             return 0.0;
         const double totalSamples = static_cast<double>(dev->getCurrentBufferSizeSamples())
                                   + static_cast<double>(dev->getOutputLatencyInSamples())
@@ -121,19 +123,22 @@ public:
     bool startRecordingWav(const juce::File &destFile, double sampleRate, int numChannels = 2)
     {
         stopRecordingWav();
-        if (sampleRate <= 0.0)
+        if (destFile == juce::File() || !std::isfinite(sampleRate) || sampleRate <= 0.0)
             return false;
-        destFile.getParentDirectory().createDirectory();
-        if (destFile.existsAsFile())
-            destFile.deleteFile();
+        if (!destFile.getParentDirectory().createDirectory().wasOk())
+            return false;
+        // JUCE FileOutputStream appends to existing files; refuse to overwrite if removal fails.
+        if (destFile.existsAsFile() && !destFile.deleteFile())
+            return false;
         std::unique_ptr<juce::OutputStream> stream(destFile.createOutputStream());
         if (stream == nullptr)
             return false;
 
+        const int clampedChannels = std::clamp(numChannels, 1, 2);
         juce::WavAudioFormat wav;
         const auto opts = juce::AudioFormatWriterOptions()
                               .withSampleRate(sampleRate)
-                              .withNumChannels(std::clamp(numChannels, 1, 2))
+                              .withNumChannels(clampedChannels)
                               .withBitsPerSample(24);
         auto writer = wav.createWriterFor(stream, opts);
         if (writer == nullptr)
@@ -144,6 +149,7 @@ public:
         {
             std::lock_guard<std::mutex> lock(recMutex_);
             activeWriter_ = std::move(threaded);
+            writerChannels_ = clampedChannels;
             lastRecordedFile_ = destFile;
         }
         recording_.store(true, std::memory_order_release);
@@ -157,6 +163,7 @@ public:
         {
             std::lock_guard<std::mutex> lock(recMutex_);
             old = std::move(activeWriter_);
+            writerChannels_ = 0;
         }
         old.reset();
         writerThread_.stopThread(2000);
@@ -171,27 +178,44 @@ public:
     }
 
     // Lock-free-guarded audio tap: only writes if standalone recording is enabled.
-    void tapAudioBlock(const float *const *channels, int /*numChannels*/, int numSamples) noexcept
+    void tapAudioBlock(const float *const *channels, int numChannels, int numSamples) noexcept
     {
-        if (!recording_.load(std::memory_order_acquire) || channels == nullptr || numSamples <= 0)
+        if (!recording_.load(std::memory_order_acquire) || channels == nullptr || numChannels <= 0 || numSamples <= 0)
             return;
         std::unique_lock<std::mutex> lock(recMutex_, std::try_to_lock);
-        if (!lock.owns_lock() || activeWriter_ == nullptr)
+        if (!lock.owns_lock() || activeWriter_ == nullptr || writerChannels_ <= 0)
             return;
+        if (numChannels == 1 && writerChannels_ == 2) {
+            if (channels[0] == nullptr)
+                return;
+            const float *monoAsStereo[2] = {channels[0], channels[0]};
+            activeWriter_->write(monoAsStereo, numSamples);
+            return;
+        }
+        if (numChannels < writerChannels_)
+            return;
+        for (int ch = 0; ch < writerChannels_; ++ch) {
+            if (channels[ch] == nullptr)
+                return;
+        }
         activeWriter_->write(channels, numSamples);
     }
 
     // Optional Standalone click metronome (audio-thread safe, zero allocation).
     void setMetronomeEnabled(bool enabled) noexcept { metroEnabled_.store(enabled, std::memory_order_relaxed); }
     bool isMetronomeEnabled() const noexcept { return metroEnabled_.load(std::memory_order_relaxed); }
-    void setMetronomeBpm(double bpm) noexcept { metroBpm_.store(std::clamp(bpm, 30.0, 300.0), std::memory_order_relaxed); }
+    void setMetronomeBpm(double bpm) noexcept
+    {
+        const double safe = std::isfinite(bpm) ? std::clamp(bpm, 30.0, 300.0) : 120.0;
+        metroBpm_.store(safe, std::memory_order_relaxed);
+    }
     double metronomeBpm() const noexcept { return metroBpm_.load(std::memory_order_relaxed); }
 
     void mixMetronomeIfEnabled(float *left, float *right, int numSamples, double sampleRate) noexcept
     {
         if (!metroEnabled_.load(std::memory_order_relaxed) || !isStandaloneRuntime())
             return;
-        if (left == nullptr || numSamples <= 0 || sampleRate <= 0.0)
+        if (left == nullptr || numSamples <= 0 || !std::isfinite(sampleRate) || sampleRate <= 0.0)
             return;
         if (right == nullptr)
             right = left;
@@ -200,7 +224,7 @@ public:
         const double clickSamples = sampleRate * 0.018;
         for (int i = 0; i < numSamples; ++i) {
             if (metroSamplePos_ < clickSamples) {
-                const bool downbeat = (metroBeatCount_ % 4) == 0;
+                const bool downbeat = (metroBeatCount_ & 3u) == 0u;
                 const double freq = downbeat ? 1500.0 : 1000.0;
                 const double env = 1.0 - (metroSamplePos_ / clickSamples);
                 const float click = static_cast<float>(0.18 * env * env
@@ -211,7 +235,7 @@ public:
             }
             metroSamplePos_ += 1.0;
             if (metroSamplePos_ >= samplesPerBeat) {
-                metroSamplePos_ -= samplesPerBeat;
+                metroSamplePos_ = std::fmod(metroSamplePos_, samplesPerBeat);
                 ++metroBeatCount_;
             }
         }
@@ -226,12 +250,13 @@ private:
     mutable std::mutex recMutex_;
     juce::TimeSliceThread writerThread_{"OpenAM-WAV-Recorder"};
     std::unique_ptr<juce::AudioFormatWriter::ThreadedWriter> activeWriter_;
+    int writerChannels_ = 0;
     juce::File lastRecordedFile_;
 
     std::atomic<bool> metroEnabled_{false};
     std::atomic<double> metroBpm_{120.0};
     double metroSamplePos_ = 0.0;
-    int metroBeatCount_ = 0;
+    uint32_t metroBeatCount_ = 0;
 };
 
 } // namespace suite

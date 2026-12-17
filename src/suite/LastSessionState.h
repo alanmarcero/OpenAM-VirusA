@@ -4,6 +4,7 @@
 #include <juce_audio_processors/juce_audio_processors.h>
 #include <atomic>
 #include <cstdint>
+#include <limits>
 #include <vector>
 
 namespace suite
@@ -95,7 +96,7 @@ public:
             return;
         if (suppressDepth_.load(std::memory_order_acquire) > 0)
             return;
-        changeGeneration_.fetch_add(1, std::memory_order_relaxed);
+        changeGeneration_.fetch_add(1, std::memory_order_release);
         dirty_.store(true, std::memory_order_release);
     }
 
@@ -145,15 +146,18 @@ public:
                 return false;
             if (!file.existsAsFile())
                 return false;
-            if (!file.loadFileAsData(data) || data.getSize() == 0)
+            if (!file.loadFileAsData(data) || data.getSize() == 0
+                || data.getSize() > static_cast<size_t>(std::numeric_limits<int>::max())) {
                 return false;
+            }
             modTimeMs = file.getLastModificationTime().toMilliseconds();
         }
 
         const ScopedSuppression guard(*this);
-        inStartupRestore_ = true;
-        processor_.setStateInformation(data.getData(), static_cast<int>(data.getSize()));
-        inStartupRestore_ = false;
+        {
+            const juce::ScopedValueSetter<bool> startupGuard(inStartupRestore_, true, false);
+            processor_.setStateInformation(data.getData(), static_cast<int>(data.getSize()));
+        }
 
         restoredFromDisk_ = true;
         restoredFileTimeMs_ = modTimeMs;
@@ -231,14 +235,27 @@ public:
 
     bool isDirty() const noexcept { return dirty_.load(std::memory_order_acquire); }
 
-private:
+    static bool isPluginHelperProcessName(const juce::String &exeLower)
+    {
+        return exeLower.contains("vst3_helper")
+            || exeLower.contains("lv2_helper")
+            || exeLower == "auval"
+            || exeLower == "auvaltool"
+            || exeLower.contains("pluginval")
+            || exeLower.contains("vst3plugintesthost")
+            || exeLower.contains("openamvirusashot")
+            || exeLower.startsWith("test_virusa_");
+    }
+
     static bool isPluginHelperProcess()
     {
         const auto exe = juce::File::getSpecialLocation(juce::File::hostApplicationPath)
                              .getFileNameWithoutExtension()
                              .toLowerCase();
-        return exe.contains("vst3_helper") || exe.contains("lv2_helper");
+        return isPluginHelperProcessName(exe);
     }
+
+private:
 
     static juce::String lockNameFor(const juce::File &file)
     {

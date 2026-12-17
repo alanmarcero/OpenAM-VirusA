@@ -20,6 +20,14 @@ constexpr std::array<const char*, 6> kSectionKeys = {{
     "Osc & Mix", "Filters+", "LFO & Mod", "Arp & Clk", "FX & Voc", "Control"
 }};
 
+template <size_t N>
+bool lookupName(const char* const (&names)[N], int val, juce::String& out) {
+    if (val < 0 || static_cast<size_t>(val) >= N)
+        return false;
+    out = names[static_cast<size_t>(val)];
+    return true;
+}
+
 void drawMeterBar(juce::Graphics& g, juce::Rectangle<float> r, float level01, juce::Colour hiCol) {
     const float v = std::clamp(level01, 0.0f, 1.0f);
     g.setColour(juce::Colour(0xff0b0c0f));
@@ -40,6 +48,7 @@ void drawMeterBar(juce::Graphics& g, juce::Rectangle<float> r, float level01, ju
 
 VirusADeepDrawer::VirusADeepDrawer(OpenVirusAProcessor& proc, VirusALook& look)
     : proc_(proc), look_(look) {
+    setTitle("Deep OS 2.80 Editor");
     multiVol_.fill(100);
     multiPan_.fill(64);
     setInterceptsMouseClicks(true, true);
@@ -47,10 +56,15 @@ VirusADeepDrawer::VirusADeepDrawer(OpenVirusAProcessor& proc, VirusALook& look)
 
 VirusADeepDrawer::~VirusADeepDrawer() {
     juce::PopupMenu::dismissAllActiveMenus();
+    endActiveDrag();
+}
+
+void VirusADeepDrawer::endActiveDrag() {
     if (dragCell_ >= 0 && dragCell_ < static_cast<int>(cells_.size()) &&
         cells_[static_cast<size_t>(dragCell_)].def != nullptr) {
         proc_.uiEndParamGesture(cells_[static_cast<size_t>(dragCell_)].def->id);
     }
+    dragCell_ = -1;
 }
 
 void VirusADeepDrawer::setActiveTab(int tabIdx) {
@@ -67,6 +81,7 @@ void VirusADeepDrawer::resized() {
 }
 
 void VirusADeepDrawer::rebuildCells() {
+    endActiveDrag();
     cells_.clear();
     const float w = static_cast<float>(getWidth());
     const float h = static_cast<float>(getHeight());
@@ -125,39 +140,81 @@ void VirusADeepDrawer::rebuildCells() {
     }
 }
 
-juce::String VirusADeepDrawer::formatParamValue(const params::DeepParamDef& d, int val) const {
-    if (std::strcmp(d.id, "saturation_curve") == 0 && val >= 0 && val < 7)
-        return params::kSaturationNames[val];
-    if (std::strcmp(d.id, "arp_mode") == 0 && val >= 0 && val < 7)
-        return params::kArpModeNames[val];
-    if (std::strcmp(d.id, "key_mode") == 0 && val >= 0 && val < 6)
-        return params::kKeyModeNames[val];
-    if (std::strcmp(d.id, "vocoder_mode") == 0 && val >= 0 && val < 13)
-        return params::kVocoderModeNames[val];
+juce::String VirusADeepDrawer::formatParamValue(const params::DeepParamDef& d, int val) {
+    juce::String name;
+    if (std::strcmp(d.id, "saturation_curve") == 0 && lookupName(params::kSaturationNames, val, name))
+        return name;
+    if (std::strcmp(d.id, "arp_mode") == 0 && lookupName(params::kArpModeNames, val, name))
+        return name;
+    if (std::strcmp(d.id, "key_mode") == 0 && lookupName(params::kKeyModeNames, val, name))
+        return name;
+    if (std::strcmp(d.id, "vocoder_mode") == 0 && lookupName(params::kVocoderModeNames, val, name))
+        return name;
     if (std::strstr(d.id, "assign_dest") != nullptr && val == 0)
         return "Off";
     if (std::strcmp(d.id, "global_led_mode") == 0) {
         static constexpr const char* kLed[3] = { "LFO", "Input", "Auto" };
-        if (val >= 0 && val < 3)
-            return kLed[val];
+        if (lookupName(kLed, val, name))
+            return name;
+    }
+    if (std::strcmp(d.id, "input_mode") == 0) {
+        static constexpr const char* kInput[4] = { "Off", "Dynamic", "Static", "ToEffects" };
+        if (lookupName(kInput, val, name))
+            return name;
+    }
+    if (std::strcmp(d.id, "ctrl_smooth") == 0) {
+        static constexpr const char* kSmooth[4] = { "Off", "On", "Auto", "Note" };
+        if (lookupName(kSmooth, val, name))
+            return name;
+    }
+    if (std::strcmp(d.id, "part_output_sel") == 0) {
+        static constexpr const char* kOut[15] = {
+            "Out1 L", "Out1 L+R", "Out1 R", "Out2 L", "Out2 L+R", "Out2 R",
+            "Out3 L", "Out3 L+R", "Out3 R", "Aux1 L", "Aux1 L+R", "Aux1 R",
+            "Aux2 L", "Aux2 L+R", "Aux2 R"
+        };
+        if (lookupName(kOut, val, name))
+            return name;
+    }
+    if (std::strcmp(d.id, "sub_shape") == 0) {
+        static constexpr const char* kSub[2] = { "Square", "Triangle" };
+        if (lookupName(kSub, val, name))
+            return name;
+    }
+    if (std::strcmp(d.id, "flt1_env_pol") == 0 || std::strcmp(d.id, "flt2_env_pol") == 0) {
+        static constexpr const char* kPol[2] = { "Neg", "Pos" };
+        if (lookupName(kPol, val, name))
+            return name;
+    }
+    if (std::strcmp(d.id, "bender_scale") == 0) {
+        static constexpr const char* kScale[2] = { "Lin", "Exp" };
+        if (lookupName(kScale, val, name))
+            return name;
+    }
+    if (std::strcmp(d.id, "lfo1_mode") == 0 || std::strcmp(d.id, "lfo2_mode") == 0 ||
+        std::strcmp(d.id, "lfo3_mode") == 0) {
+        static constexpr const char* kMode[2] = { "Poly", "Mono" };
+        if (lookupName(kMode, val, name))
+            return name;
     }
     if (std::strcmp(d.id, "lfo3_shape") == 0) {
         static constexpr const char* kShp[6] = { "Sine", "Tri", "Saw", "Square", "S&H", "S&G" };
-        if (val >= 0 && val < 6)
-            return kShp[val];
+        if (lookupName(kShp, val, name))
+            return name;
     }
     if (std::strcmp(d.id, "lfo3_dest") == 0) {
-        static constexpr const char* kDst[6] = { "Osc 1+2", "Osc 1", "Osc 2", "PW 1+2", "Reso", "Sync" };
-        if (val >= 0 && val < 6)
-            return kDst[val];
+        static constexpr const char* kDst[7] = { "Osc1", "Osc1+2", "Osc2", "Pw1", "Pw1+2", "Pw2", "SyncPhase" };
+        if (lookupName(kDst, val, name))
+            return name;
     }
     if (std::strstr(d.id, "_clock") != nullptr) {
-        static constexpr const char* kClk[17] = {
+        static constexpr const char* kClk[20] = {
             "Off", "1/64", "1/32", "1/16", "1/8", "1/4", "1/2", "3/64",
-            "3/32", "3/16", "3/8", "1/24", "1/12", "1/6", "1/3", "2/3", "1/1"
+            "3/32", "3/16", "3/8", "1/24", "1/12", "1/6", "1/3", "2/3", "3/4",
+            "1/1", "2/1", "4/1"
         };
-        if (val >= 0 && val < 17)
-            return kClk[val];
+        if (lookupName(kClk, val, name))
+            return name;
     }
     if (d.bipolar)
         return juce::String((val - 64 >= 0 ? "+" : "")) + juce::String(val - 64);
@@ -172,6 +229,8 @@ void VirusADeepDrawer::paint(juce::Graphics& g) {
     g.fillRect(b);
     g.setColour(col::crimsonMid);
     g.fillRect(0.0f, 0.0f, b.getWidth(), 2.0f);
+    if (b.getWidth() < 80.0f || b.getHeight() < 80.0f)
+        return;
 
     // Side mahogany cheek continuity across drawer height.
     const float sx = b.getWidth() / static_cast<float>(kCanvasW);
@@ -281,6 +340,7 @@ int VirusADeepDrawer::hitTestCell(juce::Point<float> pt) const noexcept {
 }
 
 void VirusADeepDrawer::mouseDown(const juce::MouseEvent& e) {
+    endActiveDrag();
     menuSuppressed_ = false;
     const int tab = hitTestTab(e.position);
     if (tab >= 0 && !isParamMenuTrigger(e)) {
@@ -299,18 +359,23 @@ void VirusADeepDrawer::mouseDown(const juce::MouseEvent& e) {
         }
         return;
     }
-    dragCell_ = idx;
-    dragStartY_ = e.position.y;
     if (cell.multiPart >= 0) {
+        dragCell_ = idx;
+        dragStartY_ = e.position.y;
         dragStartNorm_ = cell.isPan
             ? (static_cast<float>(multiPan_[static_cast<size_t>(cell.multiPart)]) / 127.0f)
             : (static_cast<float>(multiVol_[static_cast<size_t>(cell.multiPart)]) / 127.0f);
         return;
     }
-    if (auto* p = proc_.apvts().getParameter(cell.def->id)) {
-        dragStartNorm_ = p->getValue();
-        proc_.uiBeginParamGesture(cell.def->id);
-    }
+    if (cell.def == nullptr)
+        return;
+    auto* p = proc_.apvts().getParameter(cell.def->id);
+    if (p == nullptr)
+        return;
+    dragCell_ = idx;
+    dragStartY_ = e.position.y;
+    dragStartNorm_ = p->getValue();
+    proc_.uiBeginParamGesture(cell.def->id);
 }
 
 void VirusADeepDrawer::mouseDrag(const juce::MouseEvent& e) {
@@ -321,29 +386,27 @@ void VirusADeepDrawer::mouseDrag(const juce::MouseEvent& e) {
     const float next = std::clamp(dragStartNorm_ + (dragStartY_ - e.position.y) * sens, 0.0f, 1.0f);
     if (cell.multiPart >= 0) {
         const int v = std::clamp(juce::roundToInt(next * 127.0f), 0, 127);
-        if (cell.isPan) {
-            multiPan_[static_cast<size_t>(cell.multiPart)] = v;
-            proc_.uiSendMidi(juce::MidiMessage::controllerEvent(cell.multiPart + 1, 10, v));
-            repaint();
+        auto& slot = cell.isPan ? multiPan_[static_cast<size_t>(cell.multiPart)]
+                                : multiVol_[static_cast<size_t>(cell.multiPart)];
+        if (slot == v)
             return;
-        }
-        multiVol_[static_cast<size_t>(cell.multiPart)] = v;
-        proc_.uiSendMidi(juce::MidiMessage::controllerEvent(cell.multiPart + 1, 7, v));
+        slot = v;
+        proc_.uiSendMidi(juce::MidiMessage::controllerEvent(cell.multiPart + 1, cell.isPan ? 10 : 7, v));
         repaint();
         return;
     }
+    if (cell.def == nullptr)
+        return;
     proc_.uiSetParamNormalized(cell.def->id, next);
     repaint();
 }
 
 void VirusADeepDrawer::mouseUp(const juce::MouseEvent&) {
-    if (dragCell_ >= 0 && dragCell_ < static_cast<int>(cells_.size()) &&
-        cells_[static_cast<size_t>(dragCell_)].def != nullptr) {
-        proc_.uiEndParamGesture(cells_[static_cast<size_t>(dragCell_)].def->id);
-    }
-    dragCell_ = -1;
+    const bool hadDrag = (dragCell_ >= 0);
+    endActiveDrag();
     menuSuppressed_ = false;
-    repaint();
+    if (hadDrag)
+        repaint();
 }
 
 void VirusADeepDrawer::mouseDoubleClick(const juce::MouseEvent& e) {
@@ -361,6 +424,8 @@ void VirusADeepDrawer::mouseDoubleClick(const juce::MouseEvent& e) {
         repaint();
         return;
     }
+    if (cell.def == nullptr)
+        return;
     if (auto* p = proc_.apvts().getParameter(cell.def->id)) {
         proc_.uiBeginParamGesture(cell.def->id);
         proc_.uiSetParamNormalized(cell.def->id, p->getDefaultValue());
@@ -369,8 +434,15 @@ void VirusADeepDrawer::mouseDoubleClick(const juce::MouseEvent& e) {
     }
 }
 
-VirusASiliconDrawer::VirusASiliconDrawer(OpenVirusAProcessor& proc, VirusALook& look)
-    : proc_(proc), look_(look) {}
+VirusASiliconDrawer::VirusASiliconDrawer(VirusALook& look)
+    : look_(look) {
+    setTitle("Silicon Hardware Inspector");
+}
+
+void VirusASiliconDrawer::setSnapshot(const OpenVirusAProcessor::UiSnapshotPod& snap) {
+    snap_ = snap;
+    repaint();
+}
 
 void VirusASiliconDrawer::paint(juce::Graphics& g) {
     const auto b = getLocalBounds().toFloat();
@@ -378,6 +450,8 @@ void VirusASiliconDrawer::paint(juce::Graphics& g) {
     g.fillRect(b);
     g.setColour(col::crimsonMid);
     g.fillRect(0.0f, 0.0f, b.getWidth(), 2.0f);
+    if (b.getWidth() < 160.0f || b.getHeight() < 60.0f)
+        return;
 
     const float sx = b.getWidth() / static_cast<float>(kCanvasW);
     VirusALook::drawWoodSurface(g, { 0.0f, 0.0f, 38.0f * sx, b.getHeight() }, false, 0x4C43484BULL, 0.0f);
@@ -419,8 +493,6 @@ void VirusASiliconDrawer::paint(juce::Graphics& g) {
                    juce::Justification::centredRight, false);
     };
 
-    const auto romInfo = proc_.buildHardwareRomInfo();
-
     // Card 0: Motorola DSP56303 @ 66 MHz
     const auto c0 = drawCard(0, "MOTOROLA DSP56303 @ 66 MHZ");
     drawRow(c0, 0, "PROGRAM COUNTER", juce::String::formatted("$%06X", snap_.dspPc), col::lcdMid);
@@ -441,7 +513,7 @@ void VirusASiliconDrawer::paint(juce::Graphics& g) {
     drawRow(c1, 1, "MACHINE CYCLES", juce::String(snap_.mcuCycles));
     drawRow(c1, 2, "BOOT STATE", snap_.booted ? "READY" : "BOOTING",
             snap_.booted ? juce::Colour(0xff56d364) : col::ledAura);
-    drawRow(c1, 3, "FLASH ROM CRC32", "0x" + romInfo.crc32Hex.fromFirstOccurrenceOf("0x", false, true).toUpperCase());
+    drawRow(c1, 3, "FLASH ROM CRC32", juce::String::formatted("0x%08X", snap_.romCrc32));
     drawRow(c1, 4, "FIRMWARE", snap_.romOfficial ? "OS 2.80 (v280g)" : "CUSTOM");
     drawRow(c1, 5, "LCD LINE 0", juce::String(snap_.lcdLine0).trim(), col::ledCore);
     drawRow(c1, 6, "LCD LINE 1", juce::String(snap_.lcdLine1).trim(), col::inkSilver);

@@ -53,12 +53,14 @@ public:
         uint64_t mcuCycles = 0;
         uint32_t unknownOps = 0;
         uint32_t essiFrames = 0;
+        uint32_t romCrc32 = 0;
         bool     romValid = false;
         bool     romOfficial = false;
         bool     booted = false;
 
         uint8_t  editBuffer[256]{};
         uint8_t  globalBuffer[128]{};
+        uint8_t  multiPart0OutSel = 1;
         uint64_t heldNotesLo = 0;
         uint64_t heldNotesHi = 0;
         float    pitchBend = 0.0f;   // -1..+1
@@ -138,7 +140,7 @@ public:
     bool importNvramBackup(const juce::File& file);
 
     // Suite & Patch Manager accessors
-    UiSnapshotPod getUiSnapshot() const noexcept { return snapBuf_.copyLatest(); }
+    UiSnapshotPod getUiSnapshot() const;
     bool isSwitchDown(int hwSwitchIdx) const noexcept;
     suite::HardwareRomInfo buildHardwareRomInfo() const;
     juce::AudioProcessorValueTreeState& apvts() noexcept { return apvts_; }
@@ -149,7 +151,8 @@ public:
     suite::PatchBankManager& patchManager() noexcept { return patchManager_; }
     void rebuildPatchManagerBanks();
     bool loadPatchRecord(const suite::PatchRecord& rec);
-    bool saveCurrentPatchToUserBank(const juce::String& name, const juce::String& bankId);
+    bool saveCurrentPatchToUserBank(const juce::String& name, const juce::String& bankId,
+                                    const juce::String& category = {});
     void revertToSavedPatch();
     void initCurrentPatch();
     void mutateCurrentPatch(float amount01);
@@ -181,6 +184,7 @@ public:
     juce::String currentPatchDisplayName() const;
     void getPanelPotRawArray(std::array<uint8_t, 32>& out) const;
     void setToastMessage(const juce::String& msg);
+    void setUserBanksRootForTesting(const juce::File& root) { userBanksRoot_ = root; }
 
     // Direct relaxed atomic telemetry for fast UI/test inspection
     std::atomic<float> pitchBendNow{ 0.0f };
@@ -220,25 +224,75 @@ private:
         uint8_t len = 0;
     };
 
+    struct PendingEditPod {
+        std::array<uint8_t, 256> patch{};
+        bool preserveLocked = false;
+        uint64_t seq = 0;
+    };
+
+    struct PendingToastPod {
+        char text[128]{};
+        uint32_t seq = 0;
+    };
+
+    // Even/odd generation bracket serializing message-thread APVTS pulls against processBlock reads.
+    class ScopedApvtsSync final {
+    public:
+        explicit ScopedApvtsSync(std::atomic<uint64_t>& gen) noexcept;
+        ~ScopedApvtsSync() noexcept;
+        uint64_t generation() const noexcept { return oddGen_; }
+
+        ScopedApvtsSync(const ScopedApvtsSync&) = delete;
+        ScopedApvtsSync& operator=(const ScopedApvtsSync&) = delete;
+
+    private:
+        std::atomic<uint64_t>& gen_;
+        uint64_t oddGen_ = 0;
+    };
+
+    static constexpr size_t kMidiOutReserveBytes = 16384;
+
     static juce::AudioProcessorValueTreeState::ParameterLayout createParameterLayout();
     void timerCallback() override;
-    void loadInitialRom();
-    bool installRomImage(const virusa::VirusARomImage& image, const juce::String& label, bool persistPath);
+    bool loadInitialRom();
+    void swapBoardLocked(const virusa::VirusABoard& next, const char* romLabel = nullptr);
+    bool installBootedBoard(const virusa::VirusABoard& booted, const juce::String& label,
+                            const juce::String& path, bool persistPath);
+    bool installRomImage(const virusa::VirusARomImage& image, const juce::String& label,
+                         const juce::String& path, bool persistPath);
     juce::File getRomConfigFile() const;
     void saveRomPathConfig(const juce::String& path) const;
+    juce::File resolveSafeUserBankDir(const juce::String& bankId) const;
+    bool exportMultiBankSysex(const juce::File& file);
 
+    int msToSamplesLocked(int ms) const noexcept;
+    float currentMasterNorm() const noexcept;
+    float currentMasterGain() const noexcept;
+    bool isBoardInMultiLocked() const noexcept;
+    void resetModeAndEditStateLocked() noexcept;
     void enqueueCmd(const PendingCmd& cmd) noexcept;
-    void flushCommandsLocked(juce::MidiBuffer& midiOut);
-    void advanceDemoSequenceLocked(int numSamples);
+    void flushPendingToastLocked();
+    void flushPendingEditLocked();
+    void flushCommandsLocked();
+    void advanceModeSwitchLocked(int numSamples);
+    void advanceEditSettleLocked(int numSamples);
     void advanceButtonDwellLocked(int numSamples);
+    void advanceDemoSequenceLocked(int numSamples);
     void syncApvtsToBoardLocked();
+    void applyBoardBuffersToApvtsLocked(const std::array<uint8_t, 256>& edit,
+                                        const std::array<uint8_t, 128>& glob,
+                                        uint8_t part0OutSel,
+                                        bool includeGlobal, bool forcePull,
+                                        bool respectLocks);
     void syncBoardToApvtsMessageThread(bool forcePull = false);
-    void trackMidiEventLocked(const uint8_t* bytes, int len, juce::MidiBuffer& midiOut);
+    void trackMidiEventLocked(const uint8_t* bytes, int len);
+    void recomputeHeldNotesLocked() noexcept;
     void applyMidiResetAllControllersLocked();
-    void releaseTrackedNotesLocked();
-    void applyPanicLocked(juce::MidiBuffer& midiOut);
+    void releaseTrackedNotesLocked(int channel0to15 = -1);
+    void applyChannelPanicLocked(uint8_t channel0to15, int cc);
+    void applyPanicLocked();
     void publishSnapshotLocked();
-    void setToastLocked(const juce::String& msg);
+    void setToastLocked(const char* msg) noexcept;
     void emitMidiClockLocked(int numSamples, double bpm, bool playing);
     void applyMasterVolumeFromSettings();
 
@@ -265,8 +319,32 @@ private:
     juce::MemoryBlock clipboardBlock_;
 
     suite::SpscRing<PendingCmd, 1024> cmdFifo_;
+    mutable std::mutex snapReadMutex_; // Non-audio readers only (never acquired on audio thread).
     mutable suite::TripleBuffer<UiSnapshotPod> snapBuf_;
     std::array<std::atomic<bool>, 32> switchDownAtomic_{};
+    std::array<std::atomic<uint8_t>, 32> potRawAtomic_{};
+
+    mutable std::mutex editWriteMutex_; // Message thread only (never acquired on audio thread).
+    suite::TripleBuffer<PendingEditPod> pendingEditBuf_;
+    std::array<uint8_t, 256> pendingEditShadow_{};
+    std::atomic<uint64_t> pendingEditSeq_{ 0 };
+    std::atomic<uint64_t> appliedEditSeq_{ 0 };
+    uint64_t lastQueuedEditSeq_ = 0;
+    uint64_t lastAppliedEditSeq_ = 0;
+    bool editSettleActive_ = false;
+    int editSettleSamples_ = 0;
+
+    mutable std::mutex uiToastMutex_; // Non-audio threads only (never acquired on audio thread).
+    suite::TripleBuffer<PendingToastPod> pendingToastBuf_;
+    char uiToastShadow_[128]{};
+    std::atomic<uint32_t> uiToastSeq_{ 0 };
+    std::atomic<uint32_t> appliedUiToastSeq_{ 0 };
+    uint32_t lastAppliedUiToastSeq_ = 0;
+
+    juce::MidiBuffer midiOut_;
+    size_t midiOutBytesUsed_ = 0;
+    juce::SmoothedValue<float> masterGainSmooth_{ 0.88f * 3.1622777f };
+    bool lastTurboMidi_ = true;
 
     std::vector<float> monoScratchR_;
     std::vector<float> auxScratchL2_;
@@ -278,27 +356,47 @@ private:
     double midiClockPhase_ = 0.0;
     float lastCpuPct_ = 0.0f;
 
+    // Non-blocking OS 2.80 Single/Multi mode-switch scheduler (audio thread under boardMutex_).
+    bool inMultiMode_ = false;
+    int modeCooldownSamples_ = 0;
+    bool pendingModeSwitch_ = false;
+    bool pendingProgramAfterMode_ = false;
+    int pendingTargetBank_ = 0;
+    int pendingTargetProg_ = 0;
+    int pendingProgDelaySamples_ = 0;
+
     // Button dwell and Demo Song CTRL+EDIT -> STORE state machine (audio thread under boardMutex_)
     std::array<int, 32> switchHoldSamples_{};
     std::array<bool, 32> switchPendingRelease_{};
     int demoStage_ = 0; // 0=idle, 1=holding CTRL+EDIT, 2=gap, 3=holding STORE
     int demoSamplesLeft_ = 0;
 
-    // Cached raw APVTS pointers (no string lookup on audio thread)
+    // Cached raw APVTS pointers and MidiCcMapping entries (no lookup on audio thread).
     std::array<std::atomic<float>*, kNumKnobParams> knobRawPtrs_{};
     std::array<std::atomic<float>*, kNumDeepParams> deepRawPtrs_{};
     std::array<std::atomic<float>*, kNumCtrlParams> ctrlRawPtrs_{};
+    std::array<const MidiCcMapping::Entry*, kNumKnobParams> knobCcEntries_{};
+    std::array<const MidiCcMapping::Entry*, kNumDeepParams> deepCcEntries_{};
+    std::array<const MidiCcMapping::Entry*, kNumCtrlParams> ctrlCcEntries_{};
+    // Written exclusively by audio thread; read atomically by message thread for lock checks.
     std::array<std::atomic<int>, kNumKnobParams> lastKnobSent_{};
     std::array<std::atomic<int>, kNumDeepParams> lastDeepSent_{};
     std::array<std::atomic<int>, kNumCtrlParams> lastCtrlSent_{};
+    // Packed (oddGen << 16) | uint16(val) baselines written by message thread during ScopedApvtsSync.
+    std::array<std::atomic<uint64_t>, kNumKnobParams> pendingKnobSync_{};
+    std::array<std::atomic<uint64_t>, kNumDeepParams> pendingDeepSync_{};
+    std::array<std::atomic<uint64_t>, kNumCtrlParams> pendingCtrlSync_{};
+    std::mutex apvtsSyncMutex_; // Message thread only (never acquired on audio thread).
+    std::atomic<uint64_t> apvtsSyncGen_{ 0 };
+    std::atomic<uint64_t> lastObservedSyncGen_{ 0 };
     std::array<uint8_t, 256> lastBoardEdit_{};
     std::array<uint8_t, 128> lastBoardGlobal_{};
+    uint8_t lastBoardPart0OutSel_ = 1;
     bool hasLastBoardEdit_ = false;
     std::atomic<uint64_t> lockedPageAMaskLo_{ 0 };
     std::atomic<uint64_t> lockedPageAMaskHi_{ 0 };
     std::atomic<uint64_t> lockedPageBMaskLo_{ 0 };
     std::atomic<uint64_t> lockedPageBMaskHi_{ 0 };
-    std::atomic<bool> suppressApvtsPush_{ false };
 
     uint64_t heldLo_ = 0;
     uint64_t heldHi_ = 0;

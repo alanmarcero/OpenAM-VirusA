@@ -158,6 +158,7 @@ public:
         limBtn_.onClick = [this]() {
             limiterMode_ = (limiterMode_ + 1) % 4;
             updateLimiterLabel();
+            updateThemeColors();
             if (cb_.onLimiterModeChanged) cb_.onLimiterModeChanged(limiterMode_);
         };
         lockVolBtn_.onClick = [this]() {
@@ -207,16 +208,21 @@ public:
 
     void setMasterState(float db, int limMode, bool locked)
     {
-        if (std::abs(static_cast<float>(volSlider_.getValue()) - db) > 0.05f)
+        if (std::isfinite(db) && std::abs(static_cast<float>(volSlider_.getValue()) - db) > 0.05f)
             volSlider_.setValue(db, juce::dontSendNotification);
-        if (limiterMode_ != limMode) {
-            limiterMode_ = std::clamp(limMode, 0, 3);
+        const int clampedMode = std::clamp(limMode, 0, 3);
+        bool themeDirty = false;
+        if (limiterMode_ != clampedMode) {
+            themeDirty = (limiterMode_ != 0) != (clampedMode != 0);
+            limiterMode_ = clampedMode;
             updateLimiterLabel();
         }
         if (masterLocked_ != locked) {
             masterLocked_ = locked;
-            updateThemeColors();
+            themeDirty = true;
         }
+        if (themeDirty)
+            updateThemeColors();
     }
 
     void setPostFxActive(bool active)
@@ -243,12 +249,12 @@ public:
 
     void updateTelemetry(float peakL, float peakR, float grDb, bool clipped, int voices, float cpuPct)
     {
-        peakL_ = std::clamp(peakL, 0.0f, 1.5f);
-        peakR_ = std::clamp(peakR, 0.0f, 1.5f);
-        grDb_ = std::clamp(grDb, 0.0f, 24.0f);
+        peakL_ = detail::clampFinite(peakL, 0.0f, 1.5f, 0.0f);
+        peakR_ = detail::clampFinite(peakR, 0.0f, 1.5f, 0.0f);
+        grDb_ = detail::clampFinite(grDb, 0.0f, 24.0f, 0.0f);
         clipped_ = clipped;
         voices_ = std::max(0, voices);
-        cpuPct_ = std::clamp(cpuPct, 0.0f, 100.0f);
+        cpuPct_ = detail::clampFinite(cpuPct, 0.0f, 100.0f, 0.0f);
         if (panicFlashTicks_ > 0)
             --panicFlashTicks_;
         repaint(meterBounds_);

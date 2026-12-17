@@ -111,11 +111,13 @@ struct DeepParamDef {
 
 inline constexpr std::array<DeepParamDef, 56> kDeepParams = {{
     // Oscillators & Mixer Extras
-    { "osc1_wave_sel",   "Osc 1 Wave Select",   "Osc & Mix",  SysExPage::PageA, 19, 0, 64,  0, false },
+    { "osc1_wave_sel",   "Osc 1 Wave Select",   "Osc & Mix",  SysExPage::PageA, 19, 0, 63,  0, false },
     { "osc1_semitone",   "Osc 1 Semitone",      "Osc & Mix",  SysExPage::PageA, 20, 0, 127, 64, true  },
     { "osc1_keyfollow",  "Osc 1 Keyfollow",     "Osc & Mix",  SysExPage::PageA, 21, 0, 127, 96, true  },
-    { "osc2_wave_sel",   "Osc 2 Wave Select",   "Osc & Mix",  SysExPage::PageA, 24, 0, 64,  0, false },
-    { "osc2_fm_mode",    "FM Mode",             "Osc & Mix",  SysExPage::PageA, 29, 0, 11,  0, false },
+    { "osc2_wave_sel",   "Osc 2 Wave Select",   "Osc & Mix",  SysExPage::PageA, 24, 0, 63,  0, false },
+    // PageB #34 is the canonical Virus FmMode slot (PageA #29 is Osc2 FiltEnvAmount);
+    // OS 2.80 ROM has no FM Mode menu/formatter (byte is 0 across factory presets).
+    { "osc2_fm_mode",    "FM Mode",             "Osc & Mix",  SysExPage::PageB, 34, 0, 11,  0, false },
     { "sub_shape",       "Sub Osc Shape",       "Osc & Mix",  SysExPage::PageA, 35, 0, 1,   0, false },
     { "noise_volume",    "Noise Volume",        "Osc & Mix",  SysExPage::PageA, 37, 0, 127, 0, false },
     { "ringmod_volume",  "Ringmod Volume",      "Osc & Mix",  SysExPage::PageA, 38, 0, 127, 0, false },
@@ -132,7 +134,7 @@ inline constexpr std::array<DeepParamDef, 56> kDeepParams = {{
     { "flt1_env_pol",    "Filter 1 Env Pol",    "Filters+",   SysExPage::PageB, 30, 0, 1,   1, false },
     { "flt2_env_pol",    "Filter 2 Env Pol",    "Filters+",   SysExPage::PageB, 31, 0, 1,   1, false },
     { "flt_cutoff_link", "Cutoff 2 Link",       "Filters+",   SysExPage::PageB, 32, 0, 1,   1, false },
-    { "flt_kt_base",     "Keytrack Base",       "Filters+",   SysExPage::PageB, 33, 0, 127, 64, true },
+    { "flt_kt_base",     "Keytrack Base",       "Filters+",   SysExPage::PageB, 33, 0, 127, 36, false },
 
     // LFO 1/2/3 & Clock
     { "lfo1_mode",       "LFO 1 Poly/Mono",     "LFO & Mod",  SysExPage::PageA, 70, 0, 1,   0, false },
@@ -143,10 +145,10 @@ inline constexpr std::array<DeepParamDef, 56> kDeepParams = {{
     { "lfo3_shape",      "LFO 3 Shape",         "LFO & Mod",  SysExPage::PageB, 8,  0, 5,   0, false },
     { "lfo3_mode",       "LFO 3 Mode",          "LFO & Mod",  SysExPage::PageB, 9,  0, 1,   0, false },
     { "lfo3_keyfollow",  "LFO 3 Keyfollow",     "LFO & Mod",  SysExPage::PageB, 10, 0, 127, 0, false },
-    { "lfo3_dest",       "LFO 3 Destination",   "LFO & Mod",  SysExPage::PageB, 11, 0, 5,   0, false },
+    { "lfo3_dest",       "LFO 3 Destination",   "LFO & Mod",  SysExPage::PageB, 11, 0, 6,   0, false },
     { "lfo3_amount",     "LFO 3 Amount",        "LFO & Mod",  SysExPage::PageB, 12, 0, 127, 0, false },
     { "lfo3_fadein",     "LFO 3 Fade-In",       "LFO & Mod",  SysExPage::PageB, 13, 0, 127, 0, false },
-    { "lfo3_clock",      "LFO 3 Clock Sync",    "LFO & Mod",  SysExPage::PageB, 21, 0, 16,  0, false },
+    { "lfo3_clock",      "LFO 3 Clock Sync",    "LFO & Mod",  SysExPage::PageB, 21, 0, 19,  0, false },
     { "lfo1_assign_dest","LFO 1 Assign Dest",   "LFO & Mod",  SysExPage::PageB, 79, 0, 122, 0, false },
     { "lfo1_assign_amt", "LFO 1 Assign Amt",    "LFO & Mod",  SysExPage::PageB, 80, 0, 127, 64, true },
     { "lfo2_assign_dest","LFO 2 Assign Dest",   "LFO & Mod",  SysExPage::PageB, 81, 0, 122, 0, false },
@@ -158,11 +160,11 @@ inline constexpr std::array<DeepParamDef, 56> kDeepParams = {{
     { "arp_octaves",     "Arp Octaves",         "Arp & Clk",  SysExPage::PageB, 3,  0, 3,   0, false },
     { "arp_hold",        "Arp Hold",            "Arp & Clk",  SysExPage::PageB, 4,  0, 1,   0, false },
     { "arp_note_len",    "Arp Note Length",     "Arp & Clk",  SysExPage::PageB, 5,  0, 127, 64, true },
-    { "arp_swing",       "Arp Swing",           "Arp & Clk",  SysExPage::PageB, 6,  0, 127, 64, true },
+    { "arp_swing",       "Arp Swing",           "Arp & Clk",  SysExPage::PageB, 6,  0, 127, 0, false },
     { "clock_tempo",     "Clock Tempo",         "Arp & Clk",  SysExPage::PageB, 16, 0, 127, 57, false },
-    { "arp_clock",       "Arp Clock Sync",      "Arp & Clk",  SysExPage::PageB, 17, 0, 16,  6, false },
-    { "lfo1_clock",      "LFO 1 Clock Sync",    "Arp & Clk",  SysExPage::PageB, 18, 0, 16,  0, false },
-    { "lfo2_clock",      "LFO 2 Clock Sync",    "Arp & Clk",  SysExPage::PageB, 19, 0, 16,  0, false },
+    { "arp_clock",       "Arp Clock Sync",      "Arp & Clk",  SysExPage::PageB, 17, 0, 17,  6, false },
+    { "lfo1_clock",      "LFO 1 Clock Sync",    "Arp & Clk",  SysExPage::PageB, 18, 0, 19,  0, false },
+    { "lfo2_clock",      "LFO 2 Clock Sync",    "Arp & Clk",  SysExPage::PageB, 19, 0, 19,  0, false },
     { "delay_clock",     "Delay Clock Sync",    "Arp & Clk",  SysExPage::PageB, 20, 0, 16,  0, false },
 
     // FX, Vocoder & Character
@@ -181,7 +183,7 @@ inline constexpr std::array<DeepParamDef, 56> kDeepParams = {{
 inline constexpr std::array<DeepParamDef, 14> kControlParams = {{
     { "analog_boost_tune","Analog Boost Tune",  "Control",    SysExPage::PageB, 98,  0, 127, 0, false  },
     { "vocoder_mode",     "Vocoder Mode",       "Control",    SysExPage::PageB, 39,  0, 12,  0, false  },
-    { "input_mode",       "Input Mode",         "Control",    SysExPage::PageA, 122, 0, 2,   0, false  },
+    { "input_mode",       "Input Mode",         "Control",    SysExPage::PageA, 101, 0, 3,   0, false  },
     { "key_mode",         "Key Mode",           "Control",    SysExPage::PageA, 94,  0, 5,   0, false  },
     { "ctrl_smooth",      "Control Smooth",     "Control",    SysExPage::PageB, 25,  0, 3,   0, false  },
     { "bender_up",        "Bender Range Up",    "Control",    SysExPage::PageB, 26,  0, 127, 66, true  },
@@ -190,9 +192,9 @@ inline constexpr std::array<DeepParamDef, 14> kControlParams = {{
     { "patch_volume",     "Patch Volume",       "Control",    SysExPage::PageA, 91,  0, 127, 95, false },
     { "panorama",         "Panorama",           "Control",    SysExPage::PageA, 10,  0, 127, 64, true  },
     { "vel_filt1_env",    "Vel -> Flt1 Env",    "Control",    SysExPage::PageB, 54,  0, 127, 64, true  },
-    { "vel_volume",       "Vel -> Volume",      "Control",    SysExPage::PageB, 58,  0, 127, 100, true },
+    { "vel_volume",       "Vel -> Volume",      "Control",    SysExPage::PageB, 60,  0, 127, 100, true },
     { "global_led_mode",  "Global LED Mode",    "Control",    SysExPage::PageC, 125, 0, 2,   2, false  },
-    { "part_output_sel",  "Part Output Select", "Control",    SysExPage::PageB, 45,  0, 14,  1, false  },
+    { "part_output_sel",  "Part Output Select", "Control",    SysExPage::PageC, 41,  0, 14,  1, false  },
 }};
 
 inline constexpr const char* kCategoryNames[17] = {
@@ -214,8 +216,8 @@ inline constexpr const char* kKeyModeNames[6] = {
 };
 
 inline constexpr const char* kVocoderModeNames[13] = {
-    "Off", "Oscillator", "Osc Hold", "Noise", "Input", "Osc+Noise",
-    "Osc+Input", "Noise+Input", "All", "Spectral 1", "Spectral 2", "Spectral 3", "Spectral 4"
+    "Off", "Osc", "OscHold", "Noise", "In L", "In L+R", "In R",
+    "Aux1 L", "Aux1 L+R", "Aux1 R", "Aux2 L", "Aux2 L+R", "Aux2 R"
 };
 
 inline const char* categoryName(uint8_t idx) noexcept {
@@ -239,50 +241,89 @@ inline std::array<uint8_t, 11> makeParamSysex(SysExPage page, uint8_t part,
     };
 }
 
+namespace detail {
+
+inline bool writeDumpSysex(uint8_t cmdByte, uint8_t bankByte, uint8_t progByte,
+                           const uint8_t data256[256], uint8_t out267[267],
+                           uint8_t deviceId = 0x10) noexcept {
+    if (data256 == nullptr || out267 == nullptr)
+        return false;
+    out267[0] = 0xF0;
+    out267[1] = 0x00;
+    out267[2] = 0x20;
+    out267[3] = 0x33;
+    out267[4] = 0x01;
+    out267[5] = static_cast<uint8_t>(deviceId & 0x7Fu);
+    out267[6] = static_cast<uint8_t>(cmdByte & 0x7Fu);
+    out267[7] = static_cast<uint8_t>(bankByte & 0x7Fu);
+    out267[8] = static_cast<uint8_t>(progByte & 0x7Fu);
+    uint32_t sum = static_cast<uint32_t>(out267[5]) + out267[6] + out267[7] + out267[8];
+    for (int i = 0; i < 256; ++i) {
+        const uint8_t b = static_cast<uint8_t>(data256[i] & 0x7Fu);
+        out267[static_cast<size_t>(9 + i)] = b;
+        sum += b;
+    }
+    out267[265] = static_cast<uint8_t>(sum & 0x7Fu);
+    out267[266] = 0xF7;
+    return true;
+}
+
+inline std::vector<uint8_t> makeDumpSysex(uint8_t cmdByte, uint8_t bankByte, uint8_t progByte,
+                                          const uint8_t data256[256], uint8_t deviceId = 0x10) {
+    if (data256 == nullptr)
+        return {};
+    std::vector<uint8_t> out(267, 0);
+    (void)writeDumpSysex(cmdByte, bankByte, progByte, data256, out.data(), deviceId);
+    return out;
+}
+
+} // namespace detail
+
+// Write a 267-byte Access Virus A Single Dump SysEx frame into a caller buffer (zero heap alloc).
+inline bool writeSingleDumpSysex(uint8_t bankByte, uint8_t progByte,
+                                 const uint8_t patch256[256], uint8_t out267[267],
+                                 uint8_t deviceId = 0x10) noexcept {
+    return detail::writeDumpSysex(0x10u, bankByte, progByte, patch256, out267, deviceId);
+}
+
 // Build a 267-byte Access Virus A Single Dump SysEx frame, preserving Page A #0
 // (Sound Version Number) and all reserved bytes verbatim.
 inline std::vector<uint8_t> makeSingleDumpSysex(uint8_t bankByte, uint8_t progByte,
                                                 const uint8_t patch256[256],
                                                 uint8_t deviceId = 0x10) {
-    std::vector<uint8_t> out(267, 0);
-    out[0] = 0xF0;
-    out[1] = 0x00;
-    out[2] = 0x20;
-    out[3] = 0x33;
-    out[4] = 0x01;
-    out[5] = static_cast<uint8_t>(deviceId & 0x7Fu);
-    out[6] = 0x10; // Single Dump command
-    out[7] = static_cast<uint8_t>(bankByte & 0x7Fu);
-    out[8] = static_cast<uint8_t>(progByte & 0x7Fu);
-    uint32_t sum = out[5] + out[6] + out[7] + out[8];
-    for (int i = 0; i < 256; ++i) {
-        const uint8_t b = static_cast<uint8_t>(patch256[i] & 0x7Fu);
-        out[static_cast<size_t>(9 + i)] = b;
-        sum += b;
-    }
-    out[265] = static_cast<uint8_t>(sum & 0x7Fu);
-    out[266] = 0xF7;
-    return out;
+    return detail::makeDumpSysex(0x10u, bankByte, progByte, patch256, deviceId);
+}
+
+// Build a 267-byte Access Virus A Multi Dump SysEx frame (command 0x11; bank 0x00=edit, 0x01=Multi bank).
+inline std::vector<uint8_t> makeMultiDumpSysex(uint8_t bankByte, uint8_t progByte,
+                                               const uint8_t multi256[256],
+                                               uint8_t deviceId = 0x10) {
+    return detail::makeDumpSysex(0x11u, bankByte, progByte, multi256, deviceId);
 }
 
 // Parse a 267-byte Access Virus A Single Dump SysEx message (returns true if valid).
 inline bool parseSingleDumpSysex(const uint8_t* data, size_t len,
                                  uint8_t& outBank, uint8_t& outProg,
                                  uint8_t outPatch256[256]) noexcept {
-    if (data == nullptr || len != 267)
+    if (data == nullptr || outPatch256 == nullptr || len != 267)
         return false;
     if (data[0] != 0xF0 || data[1] != 0x00 || data[2] != 0x20 || data[3] != 0x33 ||
         data[4] != 0x01 || data[6] != 0x10 || data[266] != 0xF7)
         return false;
-    uint32_t sum = 0;
-    for (size_t i = 5; i < 265; ++i)
-        sum += data[i];
-    if ((sum & 0x7Fu) != (data[265] & 0x7Fu))
+    if ((data[265] & 0x80u) != 0)
         return false;
-    outBank = data[7] & 0x7Fu;
-    outProg = data[8] & 0x7Fu;
+    uint32_t sum = 0;
+    for (size_t i = 5; i < 265; ++i) {
+        if ((data[i] & 0x80u) != 0)
+            return false;
+        sum += data[i];
+    }
+    if ((sum & 0x7Fu) != data[265])
+        return false;
+    outBank = data[7];
+    outProg = data[8];
     for (int i = 0; i < 256; ++i)
-        outPatch256[i] = data[static_cast<size_t>(9 + i)] & 0x7Fu;
+        outPatch256[i] = data[static_cast<size_t>(9 + i)];
     return true;
 }
 

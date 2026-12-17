@@ -16,7 +16,8 @@ namespace virusa {
 class Sab80c535 {
 public:
     static constexpr double kMachineCycleHz = 1000000.0; // 12 MHz / 12
-    static constexpr size_t kUartQueueCap = 8192;
+    static constexpr size_t kUartQueueCap = 65536;
+    static_assert((kUartQueueCap & (kUartQueueCap - 1u)) == 0, "kUartQueueCap must be a power of two");
 
     using CodeReadFn   = std::function<uint8_t(uint16_t addr)>;
     using XDataReadFn  = std::function<uint8_t(uint16_t addr)>;
@@ -46,6 +47,7 @@ public:
 
     // Zero-alloc fixed ring buffer for incoming MIDI bytes.
     bool queueUartRx(uint8_t byte);
+    bool queueUartRxMessage(const uint8_t* bytes, size_t len);
     void clearUartRx();
     void setTurboMidi(bool turbo) { turboMidi_ = turbo; }
     size_t pendingRxCount() const;
@@ -97,6 +99,7 @@ public:
 
     uint64_t totalCycles = 0;
     uint32_t illegalCount = 0;
+    uint64_t uartRxDroppedCount = 0;
 
     uint16_t getDPTR() const { return static_cast<uint16_t>((uint16_t(DPH) << 8) | DPL); }
 
@@ -124,6 +127,7 @@ private:
     int rxReadGuard_ = 0;
     bool rxUnread_ = false;
     bool turboMidi_ = false;
+    uint8_t t2PrescaleRem_ = 0;
 
     std::array<uint8_t, kUartQueueCap> rxRing_{};
     size_t rxHead_ = 0;
@@ -154,6 +158,15 @@ private:
     void opAdd(uint8_t val, bool withCarry);
     void opSubb(uint8_t val);
     void startAdcConversion();
+    inline uint8_t enabledPendingIrqMask() const noexcept {
+        if ((IEN0 & 0x80u) == 0)
+            return 0;
+        const uint8_t tcon = static_cast<uint8_t>(((TCON >> 1) & 0x05u) | ((TCON >> 4) & 0x0Au));
+        const uint8_t en0 = static_cast<uint8_t>(
+            IEN0 & (tcon | ((SCON & 0x03u) ? 0x10u : 0u) | ((IRCON & 0xC0u) ? 0x20u : 0u)));
+        const uint8_t en1 = static_cast<uint8_t>((IEN1 & IRCON & 0x01u) << 6);
+        return static_cast<uint8_t>(en0 | en1);
+    }
     void advancePeripherals(int cycles);
     bool checkInterrupts(int& cyclesOut);
 };
