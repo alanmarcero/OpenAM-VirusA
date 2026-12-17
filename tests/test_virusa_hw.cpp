@@ -202,6 +202,37 @@ void testCpuDspPrimitives() {
         d.b = 0; d.sr = 0x0300u; d.pc = 0x134; d.step();
         check(d.b == -3LL, "DSP56303 EXTRACT sign-extends across bit 55 when offset+width > 56");
 
+        // Regression: runInstructions() parallel moves to A0/A1/A2/B0/B1/B2 match step() (isAccReg, not just REG_A/B)
+        {
+            const uint32_t ops[] = {
+                0x2C1280u, // MPY +X0,X0,A  #$12,A1  (ParPm2Imm)
+                0x208C10u, // ADD B,A       X0,A1    (ParPm2Reg)
+                0x50A080u, // MPY +X0,X0,A  X:$20,A0 (FastPm4Mpy)
+                0x54A010u, // ADD B,A       X:$20,A1 (ParPm4Single)
+                0x409000u, // MOVE          L:$10,A10 (ParLMove read)
+                0x441000u, // MOVE          A,L:$10   (ParLMove write)
+            };
+            bool parOk = true;
+            d.writeP(0x142, 0x000000u);
+            for (uint32_t op : ops) {
+                d.writeP(0x140, op);
+                d.writeP(0x141, 0x000000u);
+                auto init = [&]() {
+                    d.a = 0x00112233445566LL; d.b = 0x00010203040506LL;
+                    d.x0 = 0x400000u; d.y0 = 0x200000u; d.sr = 0x0300u;
+                    d.writeX(0x20, 0xABCDEFu); d.writeX(0x10, 0x123456u); d.writeY(0x10, 0x789ABCu);
+                    d.pc = 0x140;
+                };
+                init(); d.step();
+                const int64_t sa = d.a, sb = d.b;
+                const uint32_t ssr = d.sr, sx = d.readX(0x10), sy = d.readY(0x10);
+                init(); d.runInstructions(1);
+                if (d.a != sa || d.b != sb || d.sr != ssr || d.readX(0x10) != sx || d.readY(0x10) != sy)
+                    parOk = false;
+            }
+            check(parOk, "DSP56303 runInstructions() matches step() for parallel moves into A0/A1 and L-moves");
+        }
+
         // Sab80c535 ORL/ANL C, bit must always fetch operand byte (no short-circuit)
         uint8_t scRom[8] = { 0x72, 0x00, 0x82, 0x00, 0xA0, 0x00, 0xB0, 0x00 };
         virusa::Sab80c535 sc;
