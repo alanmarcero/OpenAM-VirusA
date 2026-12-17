@@ -1,0 +1,17 @@
+build/
+build-*/
+CMakeUserPresets.json
+.DS_Store
+*.swp
+*.swo
+*.user
+*.bin
+*.mid
+!roms/First_A_28.mid
+!roms/second_A_28.mid
+*.zip
+*.pkg
+dist/
+OpenAM-VirusA-v*/
+*.syx
+!tests/fixtures/*

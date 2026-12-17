@@ -1,0 +1,1782 @@
+/* SPDX-License-Identifier: MPL-2.0
+ * Copyright (C) 2026 Alan Marcero (OpenAM-VirusA) */
+#include "PluginProcessor.h"
+#include "PluginEditor.h"
+
+#if defined(OPENAM_VIRUSA_EMBED_ROM_BIN) && OPENAM_VIRUSA_EMBED_ROM_BIN
+    virusa::VirusARomImage binImg;
+    if (virusa::VirusARomLoader::loadFromMemory(
+            reinterpret_cast<const uint8_t*>(virusaroms::virus_a_embed_bin),
+            static_cast<size_t>(virusaroms::virus_a_embed_binSize),
+            "Embedded Virus A ROM",
+            binImg) && binImg.valid) {
+        loadedRomPath_ = "<embedded:custom>";
+        return installRomImage(binImg, "OS 2.80 (Embedded)", false);
+    }
+#endif
+#if defined(OPENAM_VIRUSA_BUNDLED_ROM) && OPENAM_VIRUSA_BUNDLED_ROM
+ #include "VirusARoms.h"
+#endif
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+
+namespace {
+
+using namespace virusa::params;
+
+constexpr const char* kStateRootTag = "OpenAMVirusAState";
+constexpr int kStateVersion = 2;
+
+template <size_t N>
+void copyCString(char (&dst)[N], const char* src) noexcept {
+    if (src == nullptr) {
+        dst[0] = '\0';
+        return;
+    }
+    const size_t n = std::min(std::strlen(src), N - 1);
+    std::memcpy(dst, src, n);
+    dst[n] = '\0';
+}
+
+bool writeBytesAtomicSafe(const juce::File& file, const void* data, size_t size) {
+    if (file == juce::File() || data == nullptr || size == 0)
+        return false;
+    file.getParentDirectory().createDirectory();
+    if (file.existsAsFile())
+        file.deleteFile();
+    auto stream = file.createOutputStream();
+    if (stream == nullptr || !stream->openedOk())
+        return false;
+    return stream->write(data, size);
+}
+
+std::string extractAsciiName(const uint8_t* ptr, size_t len) {
+    std::string out(len, ' ');
+    for (size_t i = 0; i < len; ++i) {
+        const uint8_t c = ptr[i] & 0x7Fu;
+        out[i] = (c >= 0x20 && c <= 0x7E) ? static_cast<char>(c) : ' ';
+    }
+    while (!out.empty() && out.back() == ' ')
+        out.pop_back();
+    if (out.empty())
+        return "Init";
+    return out;
+}
+
+float* safeWritePtr(juce::AudioBuffer<float>& buf, int chIdx) noexcept {
+    if (chIdx < 0 || chIdx >= buf.getNumChannels())
+        return nullptr;
+    return buf.getWritePointer(chIdx);
+}
+
+const float* safeReadPtr(const juce::AudioBuffer<float>& buf, int chIdx) noexcept {
+    if (chIdx < 0 || chIdx >= buf.getNumChannels())
+        return nullptr;
+    return buf.getReadPointer(chIdx);
+}
+
+bool isParamBitSet(uint64_t lo, uint64_t hi, uint8_t idx) noexcept {
+    if (idx < 64)
+        return ((lo >> idx) & 1ULL) != 0;
+    if (idx < 128)
+        return ((hi >> (idx - 64)) & 1ULL) != 0;
+    return false;
+}
+
+void setParamBit(uint64_t& lo, uint64_t& hi, uint8_t idx) noexcept {
+    if (idx < 64) {
+        lo |= (1ULL << idx);
+        return;
+    }
+    if (idx < 128)
+        hi |= (1ULL << (idx - 64));
+}
+
+bool isZeroDefaultParam(const KnobDef& k) noexcept {
+    return k.page == SysExPage::None || k.paramIdx >= 128;
+}
+
+} // namespace
+
+juce::AudioProcessorValueTreeState::ParameterLayout OpenVirusAProcessor::createParameterLayout() {
+    juce::AudioProcessorValueTreeState::ParameterLayout layout;
+
+    auto addGroup = [&](const juce::String& groupId, const char* groupName,
+                        std::vector<std::unique_ptr<juce::RangedAudioParameter>>&& items) {
+        auto grp = std::make_unique<juce::AudioProcessorParameterGroup>(groupId, groupName, "|");
+        for (auto& p : items)
+            grp->addChild(std::move(p));
+        layout.add(std::move(grp));
+    };
+
+    const char* knobGroups[] = { "Master", "LFO 1", "LFO 2", "OSC 1", "OSC 2", "Mixer", "Edit", "Filters", "Amplifier" };
+    for (const char* gName : knobGroups) {
+        std::vector<std::unique_ptr<juce::RangedAudioParameter>> items;
+        for (const auto& k : kPanelKnobs) {
+            if (std::strcmp(k.group, gName) != 0)
+                continue;
+            if (std::strcmp(k.id, "master_volume") == 0) {
+                items.push_back(std::make_unique<juce::AudioParameterFloat>(
+                    juce::ParameterID{ k.id, 1 }, k.name,
+                    juce::NormalisableRange<float>(0.0f, 1.0f, 0.001f),
+                    static_cast<float>(k.defaultVal) / 127.0f));
+                continue;
+            }
+            items.push_back(std::make_unique<juce::AudioParameterInt>(
+                juce::ParameterID{ k.id, 1 }, k.name, 0, 127, static_cast<int>(k.defaultVal)));
+        }
+        if (!items.empty())
+            addGroup(juce::String("grp_") + gName, gName, std::move(items));
+    }
+
+    auto deepGrp = std::make_unique<juce::AudioProcessorParameterGroup>("grp_deep", "Deep OS 2.80", "|");
+    for (const auto& d : kDeepParams) {
+        deepGrp->addChild(std::make_unique<juce::AudioParameterInt>(
+            juce::ParameterID{ d.id, 1 }, d.name,
+            static_cast<int>(d.minVal), static_cast<int>(d.maxVal), static_cast<int>(d.defaultVal)));
+    }
+    for (const auto& c : kControlParams) {
+        deepGrp->addChild(std::make_unique<juce::AudioParameterInt>(
+            juce::ParameterID{ c.id, 1 }, c.name,
+            static_cast<int>(c.minVal), static_cast<int>(c.maxVal), static_cast<int>(c.defaultVal)));
+    }
+    layout.add(std::move(deepGrp));
+    return layout;
+}
+
+OpenVirusAProcessor::OpenVirusAProcessor()
+    : AudioProcessor(BusesProperties()
+                         .withOutput("OUT 1 (Main)", juce::AudioChannelSet::stereo(), true)
+                         .withOutput("OUT 2", juce::AudioChannelSet::stereo(), false)
+                         .withOutput("OUT 3", juce::AudioChannelSet::stereo(), false)
+                         .withInput("EXT IN", juce::AudioChannelSet::stereo(), false)),
+      apvts_(*this, nullptr, "PARAMS", createParameterLayout()) {
+    (void)suite::StandaloneAudioBridge::instance();
+    for (auto& a : switchDownAtomic_)
+        a.store(false, std::memory_order_relaxed);
+
+    for (size_t i = 0; i < kNumKnobParams; ++i) {
+        knobRawPtrs_[i] = apvts_.getRawParameterValue(kPanelKnobs[i].id);
+        const int initV = isZeroDefaultParam(kPanelKnobs[i]) ? static_cast<int>(kPanelKnobs[i].defaultVal) : -1;
+        lastKnobSent_[i].store(initV, std::memory_order_relaxed);
+    }
+    for (size_t i = 0; i < kNumDeepParams; ++i) {
+        deepRawPtrs_[i] = apvts_.getRawParameterValue(kDeepParams[i].id);
+        lastDeepSent_[i].store(-1, std::memory_order_relaxed);
+    }
+    for (size_t i = 0; i < kNumCtrlParams; ++i) {
+        ctrlRawPtrs_[i] = apvts_.getRawParameterValue(kControlParams[i].id);
+        lastCtrlSent_[i].store(-1, std::memory_order_relaxed);
+    }
+
+    userBanksRoot_ = juce::File::getSpecialLocation(juce::File::userDocumentsDirectory)
+                         .getChildFile("Alan Marcero")
+                         .getChildFile("OpenAM-VirusA")
+                         .getChildFile("UserBanks");
+
+    if (wrapperType != wrapperType_Undefined) {
+        extSettings_.loadDefaults("OpenAM-VirusA");
+        patchManager_.loadDatabase();
+    }
+    if (wrapperType == wrapperType_Standalone)
+        extSettings_.qwertyCaptureEnabled = true;
+
+    rtSettings_.publish(extSettings_.rt);
+    safetyLimiter_.prepare(hostSampleRate_);
+    postFx_.prepare(hostSampleRate_);
+    applyMasterVolumeFromSettings();
+
+    loadInitialRom();
+    {
+        std::lock_guard<std::mutex> lk(boardMutex_);
+        board_.setTurboMidi(extSettings_.rt.turboMidi);
+        publishSnapshotLocked();
+    }
+    syncBoardToApvtsMessageThread(true);
+
+    lastSavedBlock_ = captureSingleEditBlock();
+    abSlots_.captureCurrentIntoActive(lastSavedBlock_);
+    undo_.reset(lastSavedBlock_);
+    rebuildPatchManagerBanks();
+    refreshLockedParamMask();
+
+    lastSession_.initialize();
+    if (juce::MessageManager::getInstanceWithoutCreating() != nullptr)
+        startTimerHz(10);
+}
+
+OpenVirusAProcessor::~OpenVirusAProcessor() {
+    lastSession_.shutdown();
+    stopTimer();
+}
+
+void OpenVirusAProcessor::prepareToPlay(double sampleRate, int samplesPerBlock) {
+    hostSampleRate_ = (sampleRate > 8000.0) ? sampleRate : 48000.0;
+    const size_t cap = static_cast<size_t>(std::max(512, samplesPerBlock));
+    monoScratchR_.assign(cap, 0.0f);
+    auxScratchL2_.assign(cap, 0.0f);
+    auxScratchR2_.assign(cap, 0.0f);
+    auxScratchL3_.assign(cap, 0.0f);
+    auxScratchR3_.assign(cap, 0.0f);
+
+    safetyLimiter_.prepare(hostSampleRate_);
+    postFx_.prepare(hostSampleRate_);
+    setLatencySamples(safetyLimiter_.latencySamples());
+
+    std::lock_guard<std::mutex> lk(boardMutex_);
+    board_.setHostSampleRate(hostSampleRate_);
+    midiOutFramer_.reset();
+    publishSnapshotLocked();
+}
+
+bool OpenVirusAProcessor::isBusesLayoutSupported(const BusesLayout& layouts) const {
+    const auto mainOut = layouts.getMainOutputChannelSet();
+    if (mainOut != juce::AudioChannelSet::stereo() && mainOut != juce::AudioChannelSet::mono())
+        return false;
+    for (int i = 1; i < layouts.outputBuses.size(); ++i) {
+        const auto bus = layouts.outputBuses.getReference(i);
+        if (!bus.isDisabled() && bus != juce::AudioChannelSet::stereo() && bus != juce::AudioChannelSet::mono())
+            return false;
+    }
+    for (int i = 0; i < layouts.inputBuses.size(); ++i) {
+        const auto bus = layouts.inputBuses.getReference(i);
+        if (!bus.isDisabled() && bus != juce::AudioChannelSet::stereo() && bus != juce::AudioChannelSet::mono())
+            return false;
+    }
+    return true;
+}
+
+void OpenVirusAProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::MidiBuffer& midiMessages) {
+    juce::ScopedNoDenormals noDenormals;
+    const int numSamples = buffer.getNumSamples();
+    const int totalCh = buffer.getNumChannels();
+    buffer.clear();
+
+    if (numSamples <= 0) {
+        midiMessages.clear();
+        return;
+    }
+
+    const auto rt = rtSettings_.copyLatest();
+    std::unique_lock<std::mutex> lk(boardMutex_, std::try_to_lock);
+    if (!lk.owns_lock()) {
+        // Always clear MIDI even on try_to_lock miss so hosts never echo stale events.
+        midiMessages.clear();
+        return;
+    }
+
+    const auto tStart = std::chrono::steady_clock::now();
+
+    keyboardState.processNextMidiBuffer(midiMessages, 0, numSamples, true);
+
+    juce::MidiBuffer midiOut;
+    board_.setMidiOutCallback([this, &midiOut](uint8_t byte) {
+        midiOutFramer_.pushByte(byte, 0, [&midiOut](const uint8_t* data, int n, int pos) {
+            if (data != nullptr && n > 0)
+                midiOut.addEvent(data, n, pos);
+        });
+    });
+
+    flushCommandsLocked(midiOut);
+
+    for (const auto meta : midiMessages) {
+        const auto msg = meta.getMessage();
+        const uint8_t* raw = msg.getRawData();
+        const int len = msg.getRawDataSize();
+        if (raw == nullptr || len <= 0)
+            continue;
+        if (rt.midiChannelFilter > 0 && msg.getChannel() > 0 && msg.getChannel() != rt.midiChannelFilter)
+            continue;
+        if (rt.ignoreProgramChange && msg.isProgramChange())
+            continue;
+        if (msg.isController()) {
+            const int cc = msg.getControllerNumber();
+            const int val = msg.getControllerValue();
+            midiCc_.applyCc(cc, val);
+            if (cc == 121) {
+                applyMidiResetAllControllersLocked();
+                board_.pushMidiMessage(raw, static_cast<size_t>(len));
+                continue;
+            }
+            if (cc == 120 || cc == 123) {
+                applyPanicLocked(midiOut);
+                continue;
+            }
+            if (cc == 1) {
+                modWheel_ = static_cast<float>(std::clamp(val, 0, 127)) / 127.0f;
+                modWheelNow.store(modWheel_, std::memory_order_relaxed);
+            }
+            if (cc == 64 && rt.sustainInverted) {
+                const uint8_t inv[3] = { raw[0], 64, static_cast<uint8_t>(127 - std::clamp(val, 0, 127)) };
+                board_.pushMidiMessage(inv, 3);
+                continue;
+            }
+        }
+        if (msg.isNoteOn() && std::abs(rt.velocityCurve) > 1e-4f) {
+            const uint8_t shaped[3] = {
+                raw[0], raw[1],
+                static_cast<uint8_t>(suite::shapeVelocity127(raw[2], rt.velocityCurve))
+            };
+            trackMidiEventLocked(shaped, 3, midiOut);
+            board_.pushMidiMessage(shaped, 3);
+            continue;
+        }
+        trackMidiEventLocked(raw, len, midiOut);
+        board_.pushMidiMessage(raw, static_cast<size_t>(len));
+    }
+
+    syncApvtsToBoardLocked();
+    advanceButtonDwellLocked(numSamples);
+    advanceDemoSequenceLocked(numSamples);
+
+    double bpm = 120.0;
+    bool isPlaying = false;
+    if (auto* ph = getPlayHead()) {
+        if (const auto pos = ph->getPosition()) {
+            if (const auto b = pos->getBpm())
+                bpm = std::clamp(*b, 30.0, 300.0);
+            isPlaying = pos->getIsPlaying();
+        }
+    }
+    emitMidiClockLocked(numSamples, bpm, isPlaying);
+
+    // Resolve output and optional sidechain channel indices safely bounded by totalCh.
+    const int out1LIdx = (getBusCount(false) > 0 && getBus(false, 0)->isEnabled())
+                       ? getChannelIndexInProcessBlockBuffer(false, 0, 0) : -1;
+    const int out1RIdx = (getBusCount(false) > 0 && getBus(false, 0)->isEnabled() &&
+                          getBus(false, 0)->getNumberOfChannels() > 1)
+                       ? getChannelIndexInProcessBlockBuffer(false, 0, 1) : -1;
+    const int out2LIdx = (getBusCount(false) > 1 && getBus(false, 1)->isEnabled())
+                       ? getChannelIndexInProcessBlockBuffer(false, 1, 0) : -1;
+    const int out2RIdx = (getBusCount(false) > 1 && getBus(false, 1)->isEnabled() &&
+                          getBus(false, 1)->getNumberOfChannels() > 1)
+                       ? getChannelIndexInProcessBlockBuffer(false, 1, 1) : -1;
+    const int out3LIdx = (getBusCount(false) > 2 && getBus(false, 2)->isEnabled())
+                       ? getChannelIndexInProcessBlockBuffer(false, 2, 0) : -1;
+    const int out3RIdx = (getBusCount(false) > 2 && getBus(false, 2)->isEnabled() &&
+                          getBus(false, 2)->getNumberOfChannels() > 1)
+                       ? getChannelIndexInProcessBlockBuffer(false, 2, 1) : -1;
+    const int inLIdx = (getBusCount(true) > 0 && getBus(true, 0)->isEnabled())
+                     ? getChannelIndexInProcessBlockBuffer(true, 0, 0) : -1;
+    const int inRIdx = (getBusCount(true) > 0 && getBus(true, 0)->isEnabled() &&
+                        getBus(true, 0)->getNumberOfChannels() > 1)
+                     ? getChannelIndexInProcessBlockBuffer(true, 0, 1) : -1;
+
+    float* const dst1L = safeWritePtr(buffer, out1LIdx);
+    float* const dst1R = (out1RIdx != out1LIdx) ? safeWritePtr(buffer, out1RIdx) : nullptr;
+    float* const dst2L = (out2LIdx != out1LIdx && out2LIdx != out1RIdx) ? safeWritePtr(buffer, out2LIdx) : nullptr;
+    float* const dst2R = (out2RIdx != out2LIdx && out2RIdx != out1LIdx && out2RIdx != out1RIdx)
+                       ? safeWritePtr(buffer, out2RIdx) : nullptr;
+    float* const dst3L = (out3LIdx != out1LIdx && out3LIdx != out1RIdx && out3LIdx != out2LIdx)
+                       ? safeWritePtr(buffer, out3LIdx) : nullptr;
+    float* const dst3R = (out3RIdx != out3LIdx && out3RIdx != out1LIdx && out3RIdx != out1RIdx)
+                       ? safeWritePtr(buffer, out3RIdx) : nullptr;
+    const float* const srcInL = safeReadPtr(buffer, inLIdx);
+    const float* const srcInR = (inRIdx >= 0) ? safeReadPtr(buffer, inRIdx) : srcInL;
+
+    const int scratchCap = std::max(1, static_cast<int>(monoScratchR_.size()));
+    float blkP2L = 0.0f, blkP2R = 0.0f, blkP3L = 0.0f, blkP3R = 0.0f;
+
+    if (totalCh > 0 && dst1L != nullptr && board_.isBooted()) {
+        int offset = 0;
+        while (offset < numSamples) {
+            const int chunk = std::min(numSamples - offset, scratchCap);
+            float* c1L = dst1L + offset;
+            float* c1R = (dst1R != nullptr) ? (dst1R + offset) : monoScratchR_.data();
+            float* c2L = (dst2L != nullptr) ? (dst2L + offset) : auxScratchL2_.data();
+            float* c2R = (dst2R != nullptr) ? (dst2R + offset) : auxScratchR2_.data();
+            float* c3L = (dst3L != nullptr) ? (dst3L + offset) : auxScratchL3_.data();
+            float* c3R = (dst3R != nullptr) ? (dst3R + offset) : auxScratchR3_.data();
+            const float* ciL = (srcInL != nullptr) ? (srcInL + offset) : nullptr;
+            const float* ciR = (srcInR != nullptr) ? (srcInR + offset) : nullptr;
+
+            board_.renderHostBlock(c1L, c1R, c2L, c2R, c3L, c3R, ciL, ciR, chunk);
+
+            // Apply analog post-DAC makeup headroom (+10 dB nominal) scaled by master_volume knob.
+            const float masterNorm = (knobRawPtrs_[0] != nullptr)
+                                   ? std::clamp(midiCc_.valueFor(knobRawPtrs_[0]), 0.0f, 1.0f)
+                                   : 0.88f;
+            const float gain = masterNorm * 3.1622777f;
+            for (int i = 0; i < chunk; ++i) {
+                c1L[i] *= gain;
+                c1R[i] *= gain;
+                if (dst2L != nullptr) c2L[i] *= gain;
+                if (dst2R != nullptr) c2R[i] *= gain;
+                if (dst3L != nullptr) c3L[i] *= gain;
+                if (dst3R != nullptr) c3R[i] *= gain;
+                blkP2L = std::max(blkP2L, std::abs(c2L[i]));
+                blkP2R = std::max(blkP2R, std::abs(c2R[i]));
+                blkP3L = std::max(blkP3L, std::abs(c3L[i]));
+                blkP3R = std::max(blkP3R, std::abs(c3R[i]));
+            }
+
+            postFx_.process(c1L, c1R, chunk, rt.postFx, bpm);
+            safetyLimiter_.process(c1L, c1R, chunk);
+
+            if (dst1R == nullptr) {
+                for (int i = 0; i < chunk; ++i)
+                    c1L[i] = 0.5f * (c1L[i] + c1R[i]);
+            }
+
+            const int stride = std::max(1, chunk / 32);
+            for (int i = 0; i < chunk; i += stride) {
+                scopeRing_[scopeWritePos_] = 0.5f * (c1L[i] + c1R[i]);
+                scopeWritePos_ = (scopeWritePos_ + 1) & 127u;
+            }
+            offset += chunk;
+        }
+    }
+
+    board_.setMidiOutCallback(nullptr);
+    midiMessages.swapWith(midiOut);
+
+    peak1L_ = std::max(safetyLimiter_.peakL(), peak1L_ * 0.88f);
+    peak1R_ = std::max(safetyLimiter_.peakR(), peak1R_ * 0.88f);
+    peak2L_ = std::max(blkP2L, peak2L_ * 0.88f);
+    peak2R_ = std::max(blkP2R, peak2R_ * 0.88f);
+    peak3L_ = std::max(blkP3L, peak3L_ * 0.88f);
+    peak3R_ = std::max(blkP3R, peak3R_ * 0.88f);
+
+    if (toastFramesLeft_ > 0) {
+        toastFramesLeft_ -= numSamples;
+        if (toastFramesLeft_ <= 0)
+            statusToastBuf_[0] = '\0';
+    }
+
+    const auto tEnd = std::chrono::steady_clock::now();
+    const double blockMs = (1000.0 * static_cast<double>(numSamples)) / hostSampleRate_;
+    const double procMs = std::chrono::duration<double, std::milli>(tEnd - tStart).count();
+    const float instPct = (blockMs > 1e-4) ? static_cast<float>(100.0 * procMs / blockMs) : 0.0f;
+    lastCpuPct_ = 0.85f * lastCpuPct_ + 0.15f * std::clamp(instPct, 0.0f, 100.0f);
+
+    publishSnapshotLocked();
+}
+
+void OpenVirusAProcessor::flushCommandsLocked(juce::MidiBuffer& midiOut) {
+    PendingCmd cmd;
+    while (cmdFifo_.pop(cmd)) {
+        switch (cmd.type) {
+            case PendingCmd::NoteOn: {
+                const uint8_t m[3] = { 0x90, static_cast<uint8_t>(cmd.a & 0x7F),
+                                       static_cast<uint8_t>(std::clamp(cmd.b, 1, 127)) };
+                trackMidiEventLocked(m, 3, midiOut);
+                board_.pushMidiMessage(m, 3);
+                break;
+            }
+            case PendingCmd::NoteOff: {
+                const uint8_t m[3] = { 0x80, static_cast<uint8_t>(cmd.a & 0x7F), 0 };
+                trackMidiEventLocked(m, 3, midiOut);
+                board_.pushMidiMessage(m, 3);
+                break;
+            }
+            case PendingCmd::PitchWheel14: {
+                const int v = std::clamp(cmd.a, 0, 16383);
+                const uint8_t m[3] = { 0xE0, static_cast<uint8_t>(v & 0x7F),
+                                       static_cast<uint8_t>((v >> 7) & 0x7F) };
+                pitchBend_ = static_cast<float>(v - 8192) / 8192.0f;
+                pitchBendNow.store(pitchBend_, std::memory_order_relaxed);
+                board_.pushMidiMessage(m, 3);
+                break;
+            }
+            case PendingCmd::ModWheel7: {
+                const int v = std::clamp(cmd.a, 0, 127);
+                const uint8_t m[3] = { 0xB0, 1, static_cast<uint8_t>(v) };
+                modWheel_ = static_cast<float>(v) / 127.0f;
+                modWheelNow.store(modWheel_, std::memory_order_relaxed);
+                board_.pushMidiMessage(m, 3);
+                break;
+            }
+            case PendingCmd::Aftertouch7: {
+                const int v = std::clamp(cmd.a, 0, 127);
+                const uint8_t m[2] = { 0xD0, static_cast<uint8_t>(v) };
+                board_.pushMidiMessage(m, 2);
+                break;
+            }
+            case PendingCmd::PotSet:
+                if (cmd.a >= 0 && cmd.a < 32)
+                    board_.setPotRaw(cmd.a, static_cast<uint8_t>(std::clamp(cmd.b, 0, 255)));
+                break;
+            case PendingCmd::SwitchSet: {
+                const int sw = cmd.a;
+                if (sw < 0 || sw >= 32)
+                    break;
+                const bool down = (cmd.b != 0);
+                if (down) {
+                    board_.setSwitch(sw, true);
+                    switchDownAtomic_[static_cast<size_t>(sw)].store(true, std::memory_order_relaxed);
+                    switchHoldSamples_[static_cast<size_t>(sw)] = static_cast<int>(hostSampleRate_ * 0.045);
+                    switchPendingRelease_[static_cast<size_t>(sw)] = false;
+                    break;
+                }
+                if (switchHoldSamples_[static_cast<size_t>(sw)] > 0) {
+                    switchPendingRelease_[static_cast<size_t>(sw)] = true;
+                    break;
+                }
+                board_.setSwitch(sw, false);
+                switchDownAtomic_[static_cast<size_t>(sw)].store(false, std::memory_order_relaxed);
+                break;
+            }
+            case PendingCmd::SysExParam: {
+                const auto syx = makeParamSysex(static_cast<SysExPage>(cmd.a),
+                                                static_cast<uint8_t>(cmd.b),
+                                                static_cast<uint8_t>(cmd.c),
+                                                cmd.data[0]);
+                board_.pushMidiMessage(syx.data(), syx.size());
+                break;
+            }
+            case PendingCmd::MidiShort:
+                if (cmd.len > 0 && cmd.len <= 3) {
+                    trackMidiEventLocked(cmd.data, cmd.len, midiOut);
+                    board_.pushMidiMessage(cmd.data, cmd.len);
+                }
+                break;
+            case PendingCmd::SelectBankProg: {
+                const int bank = std::clamp(cmd.a, 0, 4);
+                const int prog = std::clamp(cmd.b, 0, 127);
+                currentBank.store(bank, std::memory_order_relaxed);
+                currentProgram.store(prog, std::memory_order_relaxed);
+                if (bank < 4) {
+                    const uint8_t msg[5] = { 0xB0, 0x20, static_cast<uint8_t>(bank),
+                                             0xC0, static_cast<uint8_t>(prog) };
+                    board_.pushMidiMessage(msg, 5);
+                    break;
+                }
+                const uint8_t syx[11] = { 0xF0, 0x00, 0x20, 0x33, 0x01, 0x10, 0x72, 0x00, 0x7A, 0x01, 0xF7 };
+                board_.pushMidiMessage(syx, 11);
+                const uint8_t pc[2] = { 0xC0, static_cast<uint8_t>(prog) };
+                board_.pushMidiMessage(pc, 2);
+                break;
+            }
+            case PendingCmd::DemoTrigger:
+                board_.setSwitch(virusa::hw::kSwCtrl, true);
+                board_.setSwitch(virusa::hw::kSwEdit, true);
+                demoStage_ = 1;
+                demoSamplesLeft_ = static_cast<int>(hostSampleRate_ * 0.08);
+                setToastLocked("Starting OS 2.80 Demo Song...");
+                break;
+            case PendingCmd::Panic:
+                applyPanicLocked(midiOut);
+                break;
+        }
+    }
+}
+
+void OpenVirusAProcessor::advanceButtonDwellLocked(int numSamples) {
+    for (int sw = 0; sw < 32; ++sw) {
+        const size_t idx = static_cast<size_t>(sw);
+        if (switchHoldSamples_[idx] <= 0)
+            continue;
+        switchHoldSamples_[idx] -= numSamples;
+        if (switchHoldSamples_[idx] <= 0 && switchPendingRelease_[idx]) {
+            switchPendingRelease_[idx] = false;
+            board_.setSwitch(sw, false);
+            switchDownAtomic_[idx].store(false, std::memory_order_relaxed);
+        }
+    }
+}
+
+void OpenVirusAProcessor::advanceDemoSequenceLocked(int numSamples) {
+    if (demoStage_ == 0)
+        return;
+    demoSamplesLeft_ -= numSamples;
+    if (demoSamplesLeft_ > 0)
+        return;
+    if (demoStage_ == 1) {
+        board_.setSwitch(virusa::hw::kSwCtrl, false);
+        board_.setSwitch(virusa::hw::kSwEdit, false);
+        demoStage_ = 2;
+        demoSamplesLeft_ = static_cast<int>(hostSampleRate_ * 0.08);
+        return;
+    }
+    if (demoStage_ == 2) {
+        board_.setSwitch(virusa::hw::kSwStore, true);
+        demoStage_ = 3;
+        demoSamplesLeft_ = static_cast<int>(hostSampleRate_ * 0.08);
+        return;
+    }
+    board_.setSwitch(virusa::hw::kSwStore, false);
+    demoStage_ = 0;
+}
+
+void OpenVirusAProcessor::syncApvtsToBoardLocked() {
+    if (!board_.isBooted() || suppressApvtsPush_.load(std::memory_order_acquire))
+        return;
+
+    for (size_t i = 0; i < kNumKnobParams; ++i) {
+        const auto& k = kPanelKnobs[i];
+        if (k.hwPot < 0 || knobRawPtrs_[i] == nullptr)
+            continue;
+        const int v = std::clamp(juce::roundToInt(midiCc_.valueFor(knobRawPtrs_[i])), 0, 127);
+        if (v == lastKnobSent_[i].load(std::memory_order_relaxed))
+            continue;
+        lastKnobSent_[i].store(v, std::memory_order_relaxed);
+        if (k.page == SysExPage::PageA || k.page == SysExPage::PageB) {
+            const auto syx = makeParamSysex(k.page, 0x40, k.paramIdx, static_cast<uint8_t>(v));
+            board_.pushMidiMessage(syx.data(), syx.size());
+            continue;
+        }
+        board_.setPotRaw(k.hwPot, static_cast<uint8_t>(std::min(255, v * 2 + (v > 63 ? 1 : 0))));
+    }
+
+    for (size_t i = 0; i < kNumDeepParams; ++i) {
+        if (deepRawPtrs_[i] == nullptr)
+            continue;
+        const auto& d = kDeepParams[i];
+        const int v = std::clamp(juce::roundToInt(midiCc_.valueFor(deepRawPtrs_[i])),
+                                 static_cast<int>(d.minVal), static_cast<int>(d.maxVal));
+        if (v == lastDeepSent_[i].load(std::memory_order_relaxed))
+            continue;
+        lastDeepSent_[i].store(v, std::memory_order_relaxed);
+        const auto syx = makeParamSysex(d.page, 0x40, d.paramIdx, static_cast<uint8_t>(v));
+        board_.pushMidiMessage(syx.data(), syx.size());
+    }
+
+    for (size_t i = 0; i < kNumCtrlParams; ++i) {
+        if (ctrlRawPtrs_[i] == nullptr)
+            continue;
+        const auto& c = kControlParams[i];
+        const int v = std::clamp(juce::roundToInt(midiCc_.valueFor(ctrlRawPtrs_[i])),
+                                 static_cast<int>(c.minVal), static_cast<int>(c.maxVal));
+        if (v == lastCtrlSent_[i].load(std::memory_order_relaxed))
+            continue;
+        lastCtrlSent_[i].store(v, std::memory_order_relaxed);
+        const uint8_t part = (c.page == SysExPage::PageC) ? 0x00 : 0x40;
+        const auto syx = makeParamSysex(c.page, part, c.paramIdx, static_cast<uint8_t>(v));
+        board_.pushMidiMessage(syx.data(), syx.size());
+    }
+}
+
+void OpenVirusAProcessor::trackMidiEventLocked(const uint8_t* bytes, int len, juce::MidiBuffer&) {
+    if (bytes == nullptr || len < 2)
+        return;
+    const uint8_t status = bytes[0] & 0xF0u;
+    if (status == 0x90 && len >= 3 && (bytes[2] & 0x7Fu) > 0) {
+        const uint8_t note = bytes[1] & 0x7Fu;
+        setParamBit(heldLo_, heldHi_, note);
+        heldNotesLo.store(heldLo_, std::memory_order_relaxed);
+        heldNotesHi.store(heldHi_, std::memory_order_relaxed);
+        return;
+    }
+    if (status == 0x80 || (status == 0x90 && len >= 3 && (bytes[2] & 0x7Fu) == 0)) {
+        const uint8_t note = bytes[1] & 0x7Fu;
+        if (note < 64) heldLo_ &= ~(1ULL << note);
+        if (note >= 64) heldHi_ &= ~(1ULL << (note - 64));
+        heldNotesLo.store(heldLo_, std::memory_order_relaxed);
+        heldNotesHi.store(heldHi_, std::memory_order_relaxed);
+        return;
+    }
+    if (status == 0xE0 && len >= 3) {
+        const int v = (static_cast<int>(bytes[1] & 0x7Fu)) | (static_cast<int>(bytes[2] & 0x7Fu) << 7);
+        pitchBend_ = static_cast<float>(v - 8192) / 8192.0f;
+        pitchBendNow.store(pitchBend_, std::memory_order_relaxed);
+        return;
+    }
+    if (status == 0xC0) {
+        currentProgram.store(bytes[1] & 0x7Fu, std::memory_order_relaxed);
+        pendingBankRebuild_.store(true, std::memory_order_relaxed);
+        return;
+    }
+    if (status == 0xB0 && len >= 3 && (bytes[1] & 0x7Fu) == 0x20) {
+        currentBank.store(std::clamp(static_cast<int>(bytes[2] & 0x7Fu), 0, 3), std::memory_order_relaxed);
+    }
+}
+
+void OpenVirusAProcessor::applyMidiResetAllControllersLocked() {
+    pitchBend_ = 0.0f;
+    modWheel_ = 0.0f;
+    pitchBendNow.store(0.0f, std::memory_order_relaxed);
+    modWheelNow.store(0.0f, std::memory_order_relaxed);
+    midiCc_.clearPerformance();
+}
+
+void OpenVirusAProcessor::applyPanicLocked(juce::MidiBuffer&) {
+    heldLo_ = 0;
+    heldHi_ = 0;
+    heldNotesLo.store(0, std::memory_order_relaxed);
+    heldNotesHi.store(0, std::memory_order_relaxed);
+    applyMidiResetAllControllersLocked();
+    // Use reset() rather than allNotesOff(0) so post-panic notes are never killed on the next block.
+    keyboardState.reset();
+    for (uint8_t ch = 0; ch < 16; ++ch) {
+        const uint8_t cc120[3] = { static_cast<uint8_t>(0xB0 | ch), 120, 0 };
+        const uint8_t cc123[3] = { static_cast<uint8_t>(0xB0 | ch), 123, 0 };
+        const uint8_t pb[3] = { static_cast<uint8_t>(0xE0 | ch), 0x00, 0x40 };
+        board_.pushMidiMessage(cc120, 3);
+        board_.pushMidiMessage(cc123, 3);
+        board_.pushMidiMessage(pb, 3);
+    }
+    setToastLocked("MIDI Panic: all notes off");
+}
+
+void OpenVirusAProcessor::emitMidiClockLocked(int numSamples, double bpm, bool playing) {
+    if (!playing) {
+        if (hostWasPlaying_) {
+            board_.pushMidiByte(0xFC);
+            hostWasPlaying_ = false;
+        }
+        return;
+    }
+    if (!hostWasPlaying_) {
+        board_.pushMidiByte(0xFA);
+        midiClockPhase_ = 0.0;
+        hostWasPlaying_ = true;
+    }
+    const double ticksPerSample = (bpm * 24.0) / (60.0 * hostSampleRate_);
+    midiClockPhase_ += ticksPerSample * static_cast<double>(numSamples);
+    while (midiClockPhase_ >= 1.0) {
+        board_.pushMidiByte(0xF8);
+        midiClockPhase_ -= 1.0;
+    }
+}
+
+void OpenVirusAProcessor::publishSnapshotLocked() {
+    const auto tel = board_.captureTelemetry();
+    auto& dst = snapBuf_.writeSlot();
+    std::memcpy(dst.lcdLine0, tel.lcdLine0, 17);
+    std::memcpy(dst.lcdLine1, tel.lcdLine1, 17);
+    std::memcpy(dst.lcdRaw0, board_.lcd.ddram.data(), 16);
+    std::memcpy(dst.lcdRaw1, board_.lcd.ddram.data() + 0x40, 16);
+    std::memcpy(dst.lcdCgram, board_.lcd.cgram.data(), 64);
+    dst.lcdDisplayOn = board_.lcd.displayOn;
+    dst.ledBits = tel.ledBits;
+    dst.lfo1LedPwm = tel.lfo1LedPwm;
+    dst.lfo2LedPwm = tel.lfo2LedPwm;
+    dst.dspPc = tel.dspPc;
+    dst.mcuPc = tel.mcuPc;
+    dst.dspInsns = tel.dspInsns;
+    dst.mcuCycles = tel.mcuCycles;
+    dst.unknownOps = tel.unknownOps;
+    dst.essiFrames = tel.essiFrames;
+    dst.romValid = tel.romValid;
+    dst.romOfficial = board_.rom.officialV280g;
+    dst.booted = tel.booted;
+
+    if (board_.sysRam.size() >= 0x2500) {
+        std::memcpy(dst.editBuffer, board_.sysRam.data(), 256);
+        std::memcpy(dst.globalBuffer, board_.sysRam.data() + 0x2400, 128);
+    }
+    dst.heldNotesLo = heldLo_;
+    dst.heldNotesHi = heldHi_;
+    dst.pitchBend = pitchBend_;
+    dst.modWheel = modWheel_;
+    dst.masterLevel = (knobRawPtrs_[0] != nullptr)
+                    ? std::clamp(knobRawPtrs_[0]->load(std::memory_order_relaxed), 0.0f, 1.0f)
+                    : 0.88f;
+    dst.peakOut1L = peak1L_;
+    dst.peakOut1R = peak1R_;
+    dst.peakOut2L = peak2L_;
+    dst.peakOut2R = peak2R_;
+    dst.peakOut3L = peak3L_;
+    dst.peakOut3R = peak3R_;
+    dst.limiterGrDb = safetyLimiter_.gainReductionDb();
+    dst.clipped = safetyLimiter_.clipped();
+    dst.cpuLoadPct = lastCpuPct_;
+    dst.currentBank = currentBank.load(std::memory_order_relaxed);
+    dst.currentProgram = currentProgram.load(std::memory_order_relaxed);
+    std::memcpy(dst.romLabel, romLabelBuf_, sizeof(dst.romLabel));
+    std::memcpy(dst.statusToast, statusToastBuf_, sizeof(dst.statusToast));
+    std::memcpy(dst.scopeWave, scopeRing_.data(), sizeof(dst.scopeWave));
+
+    ledBitsNow.store(tel.ledBits, std::memory_order_relaxed);
+    lfo1LedPwmNow.store(tel.lfo1LedPwm, std::memory_order_relaxed);
+    lfo2LedPwmNow.store(tel.lfo2LedPwm, std::memory_order_relaxed);
+    snapBuf_.publish();
+}
+
+void OpenVirusAProcessor::setToastLocked(const juce::String& msg) {
+    copyCString(statusToastBuf_, msg.toRawUTF8());
+    toastFramesLeft_ = static_cast<int>(hostSampleRate_ * 2.5);
+}
+
+void OpenVirusAProcessor::setToastMessage(const juce::String& msg) {
+    std::lock_guard<std::mutex> lk(boardMutex_);
+    setToastLocked(msg);
+    publishSnapshotLocked();
+}
+
+void OpenVirusAProcessor::enqueueCmd(const PendingCmd& cmd) noexcept {
+    (void)cmdFifo_.push(cmd);
+}
+
+void OpenVirusAProcessor::uiNoteOn(int midiNote, int velocity) {
+    PendingCmd c;
+    c.type = PendingCmd::NoteOn;
+    c.a = std::clamp(midiNote, 0, 127);
+    c.b = std::clamp(velocity, 1, 127);
+    enqueueCmd(c);
+}
+
+void OpenVirusAProcessor::uiNoteOff(int midiNote) {
+    PendingCmd c;
+    c.type = PendingCmd::NoteOff;
+    c.a = std::clamp(midiNote, 0, 127);
+    enqueueCmd(c);
+}
+
+void OpenVirusAProcessor::uiPitchWheel14(int value0to16383) {
+    const int v = std::clamp(value0to16383, 0, 16383);
+    pitchBendNow.store(static_cast<float>(v - 8192) / 8192.0f, std::memory_order_relaxed);
+    PendingCmd c;
+    c.type = PendingCmd::PitchWheel14;
+    c.a = v;
+    enqueueCmd(c);
+}
+
+void OpenVirusAProcessor::uiPitchWheelNorm(float normMinus1To1) {
+    const float n = std::clamp(normMinus1To1, -1.0f, 1.0f);
+    const int v = std::clamp(static_cast<int>(std::lround(n * 8192.0f)) + 8192, 0, 16383);
+    uiPitchWheel14(v);
+}
+
+void OpenVirusAProcessor::uiModWheelCc1(int value0to127) {
+    const int v = std::clamp(value0to127, 0, 127);
+    modWheelNow.store(static_cast<float>(v) / 127.0f, std::memory_order_relaxed);
+    PendingCmd c;
+    c.type = PendingCmd::ModWheel7;
+    c.a = v;
+    enqueueCmd(c);
+}
+
+void OpenVirusAProcessor::uiModWheelNorm(float norm0To1) {
+    uiModWheelCc1(static_cast<int>(std::lround(std::clamp(norm0To1, 0.0f, 1.0f) * 127.0f)));
+}
+
+void OpenVirusAProcessor::uiAftertouch(float norm0To1) {
+    PendingCmd c;
+    c.type = PendingCmd::Aftertouch7;
+    c.a = static_cast<int>(std::lround(std::clamp(norm0To1, 0.0f, 1.0f) * 127.0f));
+    enqueueCmd(c);
+}
+
+void OpenVirusAProcessor::uiSetPot(int hwPotIdx, uint8_t value0to255) {
+    PendingCmd c;
+    c.type = PendingCmd::PotSet;
+    c.a = hwPotIdx;
+    c.b = value0to255;
+    enqueueCmd(c);
+}
+
+void OpenVirusAProcessor::uiSetSwitch(int hwSwitchIdx, bool pressed) {
+    PendingCmd c;
+    c.type = PendingCmd::SwitchSet;
+    c.a = hwSwitchIdx;
+    c.b = pressed ? 1 : 0;
+    enqueueCmd(c);
+}
+
+void OpenVirusAProcessor::uiSendSysExParam(SysExPage page, uint8_t part, uint8_t paramIdx, uint8_t value) {
+    PendingCmd c;
+    c.type = PendingCmd::SysExParam;
+    c.a = static_cast<int>(page);
+    c.b = part;
+    c.c = paramIdx;
+    c.data[0] = value & 0x7Fu;
+    enqueueCmd(c);
+}
+
+void OpenVirusAProcessor::uiSelectBankProgram(int bank0to4, int prog0to127) {
+    PendingCmd c;
+    c.type = PendingCmd::SelectBankProg;
+    c.a = std::clamp(bank0to4, 0, 4);
+    c.b = std::clamp(prog0to127, 0, 127);
+    enqueueCmd(c);
+    patchDirty_.store(false, std::memory_order_relaxed);
+}
+
+void OpenVirusAProcessor::uiTriggerDemoSong() {
+    PendingCmd c;
+    c.type = PendingCmd::DemoTrigger;
+    enqueueCmd(c);
+}
+
+void OpenVirusAProcessor::uiPanic() {
+    pitchBendNow.store(0.0f, std::memory_order_relaxed);
+    modWheelNow.store(0.0f, std::memory_order_relaxed);
+    heldNotesLo.store(0, std::memory_order_relaxed);
+    heldNotesHi.store(0, std::memory_order_relaxed);
+    PendingCmd c;
+    c.type = PendingCmd::Panic;
+    enqueueCmd(c);
+}
+
+void OpenVirusAProcessor::uiSendMidi(const juce::MidiMessage& msg) {
+    const int n = msg.getRawDataSize();
+    if (n <= 0 || n > 3)
+        return;
+    PendingCmd c;
+    c.type = PendingCmd::MidiShort;
+    c.len = static_cast<uint8_t>(n);
+    std::memcpy(c.data, msg.getRawData(), static_cast<size_t>(n));
+    enqueueCmd(c);
+}
+
+void OpenVirusAProcessor::uiBeginParamGesture(const juce::String& id) {
+    if (auto* p = apvts_.getParameter(id))
+        p->beginChangeGesture();
+}
+
+void OpenVirusAProcessor::uiEndParamGesture(const juce::String& id) {
+    if (auto* p = apvts_.getParameter(id))
+        p->endChangeGesture();
+    pushUndoSnapshot(id);
+}
+
+void OpenVirusAProcessor::uiSetParamNormalized(const juce::String& id, float norm0to1) {
+    if (auto* p = apvts_.getParameter(id)) {
+        p->setValueNotifyingHost(std::clamp(norm0to1, 0.0f, 1.0f));
+        patchDirty_.store(true, std::memory_order_relaxed);
+    }
+}
+
+bool OpenVirusAProcessor::isSwitchDown(int hwSwitchIdx) const noexcept {
+    if (hwSwitchIdx < 0 || hwSwitchIdx >= 32)
+        return false;
+    return switchDownAtomic_[static_cast<size_t>(hwSwitchIdx)].load(std::memory_order_relaxed);
+}
+
+void OpenVirusAProcessor::timerCallback() {
+    ++timerTickCount_;
+    if (pendingBankRebuild_.exchange(false, std::memory_order_relaxed))
+        syncBoardToApvtsMessageThread(true);
+    if ((timerTickCount_ % 5) == 0) {
+        refreshLockedParamMask();
+        const int lat = safetyLimiter_.latencySamples();
+        if (lat != getLatencySamples())
+            setLatencySamples(lat);
+    }
+    if ((timerTickCount_ % 2) == 0)
+        syncBoardToApvtsMessageThread(false);
+}
+
+void OpenVirusAProcessor::refreshLockedParamMask() {
+    uint64_t aLo = 0, aHi = 0, bLo = 0, bHi = 0;
+    for (const auto& k : kPanelKnobs) {
+        if (!midiCc_.isLocked(k.id) || isZeroDefaultParam(k))
+            continue;
+        if (k.page == SysExPage::PageA) setParamBit(aLo, aHi, k.paramIdx);
+        if (k.page == SysExPage::PageB) setParamBit(bLo, bHi, k.paramIdx);
+    }
+    for (const auto& d : kDeepParams) {
+        if (!midiCc_.isLocked(d.id))
+            continue;
+        if (d.page == SysExPage::PageA) setParamBit(aLo, aHi, d.paramIdx);
+        if (d.page == SysExPage::PageB) setParamBit(bLo, bHi, d.paramIdx);
+    }
+    for (const auto& c : kControlParams) {
+        if (!midiCc_.isLocked(c.id))
+            continue;
+        if (c.page == SysExPage::PageA) setParamBit(aLo, aHi, c.paramIdx);
+        if (c.page == SysExPage::PageB) setParamBit(bLo, bHi, c.paramIdx);
+    }
+    lockedPageAMaskLo_.store(aLo, std::memory_order_relaxed);
+    lockedPageAMaskHi_.store(aHi, std::memory_order_relaxed);
+    lockedPageBMaskLo_.store(bLo, std::memory_order_relaxed);
+    lockedPageBMaskHi_.store(bHi, std::memory_order_relaxed);
+}
+
+void OpenVirusAProcessor::syncBoardToApvtsMessageThread(bool forcePull) {
+    std::array<uint8_t, 256> edit{};
+    std::array<uint8_t, 128> glob{};
+    bool booted = false;
+    {
+        std::lock_guard<std::mutex> lk(boardMutex_);
+        booted = board_.isBooted();
+        if (booted && board_.sysRam.size() >= 0x2500) {
+            std::memcpy(edit.data(), board_.sysRam.data(), 256);
+            std::memcpy(glob.data(), board_.sysRam.data() + 0x2400, 128);
+        }
+    }
+    if (!booted)
+        return;
+
+    const bool boardChanged = forcePull || !hasLastBoardEdit_ || edit != lastBoardEdit_ || glob != lastBoardGlobal_;
+    if (!boardChanged)
+        return;
+    const bool hadPrev = hasLastBoardEdit_;
+    const auto prevEdit = lastBoardEdit_;
+    const auto prevGlob = lastBoardGlobal_;
+    lastBoardEdit_ = edit;
+    lastBoardGlobal_ = glob;
+    hasLastBoardEdit_ = true;
+
+    suppressApvtsPush_.store(true, std::memory_order_release);
+    auto guard = lastSession_.suppressMarkingDirty();
+
+    auto pullByte = [&](const char* id, SysExPage page, uint8_t idx, std::atomic<int>& lastSentAtom) {
+        if (idx >= 128)
+            return;
+        uint8_t val = 0;
+        uint8_t prevVal = 0;
+        if (page == SysExPage::PageA) { val = edit[idx] & 0x7Fu; prevVal = prevEdit[idx] & 0x7Fu; }
+        if (page == SysExPage::PageB) { val = edit[128 + idx] & 0x7Fu; prevVal = prevEdit[128 + idx] & 0x7Fu; }
+        if (page == SysExPage::PageC) { val = glob[idx] & 0x7Fu; prevVal = prevGlob[idx] & 0x7Fu; }
+        if (!forcePull && hadPrev && val == prevVal)
+            return;
+        const int lastSent = lastSentAtom.load(std::memory_order_relaxed);
+        if (midiCc_.isLocked(id) && lastSent >= 0 && lastSent != static_cast<int>(val)) {
+            const uint8_t part = (page == SysExPage::PageC) ? 0x00 : 0x40;
+            uiSendSysExParam(page, part, idx, static_cast<uint8_t>(lastSent));
+            return;
+        }
+        if (static_cast<int>(val) == lastSent)
+            return;
+        lastSentAtom.store(static_cast<int>(val), std::memory_order_relaxed);
+        if (auto* p = apvts_.getParameter(id))
+            p->setValueNotifyingHost(p->convertTo0to1(static_cast<float>(val)));
+    };
+
+    for (size_t i = 0; i < kNumKnobParams; ++i) {
+        const auto& k = kPanelKnobs[i];
+        if (!isZeroDefaultParam(k))
+            pullByte(k.id, k.page, k.paramIdx, lastKnobSent_[i]);
+    }
+    for (size_t i = 0; i < kNumDeepParams; ++i) {
+        const auto& d = kDeepParams[i];
+        pullByte(d.id, d.page, d.paramIdx, lastDeepSent_[i]);
+    }
+    for (size_t i = 0; i < kNumCtrlParams; ++i) {
+        const auto& c = kControlParams[i];
+        pullByte(c.id, c.page, c.paramIdx, lastCtrlSent_[i]);
+    }
+
+    suppressApvtsPush_.store(false, std::memory_order_release);
+}
+
+juce::File OpenVirusAProcessor::getRomConfigFile() const {
+    return juce::File::getSpecialLocation(juce::File::userApplicationDataDirectory)
+        .getChildFile("OpenAM-VirusA")
+        .getChildFile("rom-path.txt");
+}
+
+void OpenVirusAProcessor::saveRomPathConfig(const juce::String& path) const {
+    const auto cfg = getRomConfigFile();
+    cfg.getParentDirectory().createDirectory();
+    if (cfg.existsAsFile())
+        cfg.deleteFile();
+    (void)cfg.replaceWithText(path);
+}
+
+bool OpenVirusAProcessor::installRomImage(const virusa::VirusARomImage& image,
+                                          const juce::String& label,
+                                          bool persistPath) {
+    if (!image.valid)
+        return false;
+    {
+        std::lock_guard<std::mutex> lk(boardMutex_);
+        if (!board_.loadRom(image))
+            return false;
+        board_.setHostSampleRate(hostSampleRate_);
+        board_.boot(8000);
+        loadedRomLabel_ = label;
+        loadedRomSha256_ = image.sha256Hex;
+        loadedRomVersion_ = image.versionTag;
+        loadedRomCrc32_ = image.crc32;
+        copyCString(romLabelBuf_, label.toRawUTF8());
+        if (persistPath)
+            setToastLocked("Loaded " + label);
+        publishSnapshotLocked();
+    }
+    if (persistPath && loadedRomPath_.isNotEmpty())
+        saveRomPathConfig(loadedRomPath_);
+    syncBoardToApvtsMessageThread(true);
+    rebuildPatchManagerBanks();
+    return true;
+}
+
+bool OpenVirusAProcessor::loadBundledRom() {
+#if defined(OPENAM_VIRUSA_EMBED_ROM_BIN) && OPENAM_VIRUSA_EMBED_ROM_BIN
+    virusa::VirusARomImage binImg;
+    if (virusa::VirusARomLoader::loadFromMemory(
+            reinterpret_cast<const uint8_t*>(virusaroms::virus_a_embed_bin),
+            static_cast<size_t>(virusaroms::virus_a_embed_binSize),
+            "Embedded Virus A ROM",
+            binImg) && binImg.valid) {
+        loadedRomPath_ = "<embedded:custom>";
+        return installRomImage(binImg, "OS 2.80 (Embedded)", false);
+    }
+#endif
+#if defined(OPENAM_VIRUSA_BUNDLED_ROM) && OPENAM_VIRUSA_BUNDLED_ROM
+    virusa::VirusARomImage img;
+    const bool ok = virusa::VirusARomLoader::loadFromMidBuffers(
+        reinterpret_cast<const uint8_t*>(virusaroms::First_A_28_mid),
+        static_cast<size_t>(virusaroms::First_A_28_midSize),
+        reinterpret_cast<const uint8_t*>(virusaroms::second_A_28_mid),
+        static_cast<size_t>(virusaroms::second_A_28_midSize),
+        "Bundled OS 2.80 (v280g)",
+        img);
+    if (ok && img.valid) {
+        loadedRomPath_ = "<bundled:roms/First_A_28.mid+second_A_28.mid>";
+        return installRomImage(img, "OS 2.80 v280g (Bundled)", false);
+    }
+#endif
+    return false;
+}
+
+bool OpenVirusAProcessor::loadRomFromFile(const juce::File& file, bool persistPath) {
+    if (!file.existsAsFile())
+        return false;
+    virusa::VirusARomImage img;
+    if (!virusa::VirusARomLoader::loadFromFile(file.getFullPathName().toStdString(), img) || !img.valid) {
+        setToastMessage("Invalid ROM: " + juce::String(img.statusMessage));
+        return false;
+    }
+    loadedRomPath_ = file.getFullPathName();
+    return installRomImage(img, file.getFileName(), persistPath);
+}
+
+void OpenVirusAProcessor::loadInitialRom() {
+    if (wrapperType != wrapperType_Undefined) {
+        const auto cfg = getRomConfigFile();
+        if (cfg.existsAsFile()) {
+            const auto saved = cfg.loadFileAsString().trim();
+            if (saved.isNotEmpty() && !saved.startsWith("<bundled:")) {
+                const juce::File f(saved);
+                if (f.existsAsFile() && loadRomFromFile(f, false))
+                    return;
+            }
+        }
+    }
+    if (loadBundledRom())
+        return;
+
+    const auto found = virusa::VirusARomLoader::findDefaultRomPath();
+    if (!found.empty()) {
+        const juce::File f(found);
+        if (loadRomFromFile(f, false))
+            return;
+    }
+    setToastMessage("No Virus A OS 2.80 ROM loaded");
+}
+
+int OpenVirusAProcessor::getCurrentProgram() {
+    return currentProgram.load(std::memory_order_relaxed);
+}
+
+void OpenVirusAProcessor::setCurrentProgram(int index) {
+    const int clamped = std::clamp(index, 0, 127);
+    uiSelectBankProgram(currentBank.load(std::memory_order_relaxed), clamped);
+}
+
+const juce::String OpenVirusAProcessor::getProgramName(int index) {
+    const int prog = std::clamp(index, 0, 127);
+    const int bank = std::clamp(currentBank.load(std::memory_order_relaxed), 0, 4);
+    std::lock_guard<std::mutex> lk(boardMutex_);
+    if (!board_.rom.valid)
+        return "Init " + juce::String(prog);
+    if (bank == 0 && board_.nvram.size() >= 0x18000)
+        return extractAsciiName(board_.nvram.data() + 0x10000 + size_t(prog) * 256 + 240, 10);
+    if (bank == 1 && board_.nvram.size() >= 0x20000)
+        return extractAsciiName(board_.nvram.data() + 0x18000 + size_t(prog) * 256 + 240, 10);
+    if (bank == 2 && board_.rom.flash.size() >= 0x58000)
+        return extractAsciiName(board_.rom.flash.data() + 0x50000 + size_t(prog) * 256 + 240, 10);
+    if (bank == 3 && board_.rom.flash.size() >= 0x60000)
+        return extractAsciiName(board_.rom.flash.data() + 0x58000 + size_t(prog) * 256 + 240, 10);
+    if (bank == 4 && board_.nvram.size() >= 0x10000)
+        return extractAsciiName(board_.nvram.data() + 0x08000 + size_t(prog) * 256 + 4, 10);
+    return "Program " + juce::String(prog);
+}
+
+void OpenVirusAProcessor::changeProgramName(int index, const juce::String& newName) {
+    const int prog = std::clamp(index, 0, 127);
+    const int bank = currentBank.load(std::memory_order_relaxed);
+    if (bank > 1)
+        return;
+    {
+        std::lock_guard<std::mutex> lk(boardMutex_);
+        const size_t base = (bank == 0 ? 0x10000u : 0x18000u) + size_t(prog) * 256u + 240u;
+        if (base + 10 <= board_.nvram.size()) {
+            const auto trimmed = newName.paddedRight(' ', 10);
+            for (size_t i = 0; i < 10; ++i)
+                board_.nvram[base + i] = static_cast<uint8_t>(trimmed[static_cast<int>(i)] & 0x7F);
+        }
+    }
+    rebuildPatchManagerBanks();
+}
+
+juce::String OpenVirusAProcessor::currentPatchDisplayName() const {
+    std::lock_guard<std::mutex> lk(boardMutex_);
+    if (!board_.isBooted() || board_.sysRam.size() < 256)
+        return "[A000] Overture K";
+    const int bank = std::clamp(currentBank.load(std::memory_order_relaxed), 0, 4);
+    const int prog = std::clamp(currentProgram.load(std::memory_order_relaxed), 0, 127);
+    static constexpr const char* kBankLetter = "ABCDM";
+    char prefix[16];
+    std::snprintf(prefix, sizeof(prefix), "[%c%03d] ", kBankLetter[bank], prog);
+    return juce::String(prefix) + extractAsciiName(board_.sysRam.data() + 240, 10);
+}
+
+void OpenVirusAProcessor::getPanelPotRawArray(std::array<uint8_t, 32>& out) const {
+    std::lock_guard<std::mutex> lk(boardMutex_);
+    for (int i = 0; i < 32; ++i)
+        out[static_cast<size_t>(i)] = board_.getPotRaw(i);
+}
+
+juce::MemoryBlock OpenVirusAProcessor::captureSingleEditBlock() const {
+    juce::MemoryBlock mb(256, true);
+    std::lock_guard<std::mutex> lk(boardMutex_);
+    if (board_.sysRam.size() >= 256)
+        std::memcpy(mb.getData(), board_.sysRam.data(), 256);
+    return mb;
+}
+
+void OpenVirusAProcessor::applySingleEditBlock(const juce::MemoryBlock& mb, bool preserveLocked) {
+    if (mb.getSize() < 256)
+        return;
+    uint8_t patch[256]{};
+    std::memcpy(patch, mb.getData(), 256);
+
+    const uint64_t aLo = lockedPageAMaskLo_.load(std::memory_order_relaxed);
+    const uint64_t aHi = lockedPageAMaskHi_.load(std::memory_order_relaxed);
+    const uint64_t bLo = lockedPageBMaskLo_.load(std::memory_order_relaxed);
+    const uint64_t bHi = lockedPageBMaskHi_.load(std::memory_order_relaxed);
+
+    {
+        std::lock_guard<std::mutex> lk(boardMutex_);
+        if (preserveLocked && board_.sysRam.size() >= 256) {
+            for (uint8_t i = 0; i < 128; ++i) {
+                if (isParamBitSet(aLo, aHi, i))
+                    patch[i] = board_.sysRam[i] & 0x7Fu;
+                if (isParamBitSet(bLo, bHi, i))
+                    patch[128 + i] = board_.sysRam[128 + i] & 0x7Fu;
+            }
+        }
+        const auto syx = makeSingleDumpSysex(0x00, 0x40, patch);
+        board_.pushMidiMessage(syx.data(), syx.size());
+        board_.runMs(35);
+        publishSnapshotLocked();
+    }
+    syncBoardToApvtsMessageThread(true);
+}
+
+void OpenVirusAProcessor::getStateInformation(juce::MemoryBlock& destData) {
+    auto root = std::make_unique<juce::XmlElement>(kStateRootTag);
+    root->setAttribute("version", kStateVersion);
+    root->setAttribute("bank", currentBank.load(std::memory_order_relaxed));
+    root->setAttribute("program", currentProgram.load(std::memory_order_relaxed));
+    root->setAttribute("editorW", savedEditorW_.load(std::memory_order_relaxed));
+    root->setAttribute("editorH", savedEditorH_.load(std::memory_order_relaxed));
+
+    auto apvtsState = apvts_.copyState();
+    midiCc_.writeState(apvtsState);
+    if (auto apvtsXml = apvtsState.createXml())
+        root->addChildElement(apvtsXml.release());
+    if (auto extXml = extSettings_.toXml())
+        root->addChildElement(extXml.release());
+    if (auto abXml = abSlots_.toXml())
+        root->addChildElement(abXml.release());
+
+    std::vector<uint8_t> nvramBlob;
+    {
+        std::lock_guard<std::mutex> lk(boardMutex_);
+        nvramBlob = board_.captureNvramState();
+    }
+    if (!nvramBlob.empty()) {
+        juce::MemoryBlock mb(nvramBlob.data(), nvramBlob.size());
+        root->setAttribute("nvramBase64", mb.toBase64Encoding());
+    }
+    copyXmlToBinary(*root, destData);
+}
+
+void OpenVirusAProcessor::setStateInformation(const void* data, int sizeInBytes) {
+    auto xml = getXmlFromBinary(data, sizeInBytes);
+    if (xml == nullptr || !xml->hasTagName(kStateRootTag))
+        return;
+
+    const bool prevLock = extSettings_.rt.lockMasterSection;
+    const float prevMasterDb = extSettings_.rt.masterVolumeDb;
+    const int prevLimMode = extSettings_.rt.limiterMode;
+    const float prevLimCeil = extSettings_.rt.limiterCeilingDb;
+    const float prevMasterNorm = (knobRawPtrs_[0] != nullptr)
+                               ? knobRawPtrs_[0]->load(std::memory_order_relaxed)
+                               : 0.88f;
+
+    {
+        auto suppress = lastSession_.suppressMarkingDirty();
+        suppressApvtsPush_.store(true, std::memory_order_release);
+
+        if (auto* extXml = xml->getChildByName("OpenAMExtendedSettings"))
+            extSettings_.fromXml(extXml);
+        if (prevLock) {
+            extSettings_.rt.lockMasterSection = true;
+            extSettings_.rt.masterVolumeDb = prevMasterDb;
+            extSettings_.rt.limiterMode = prevLimMode;
+            extSettings_.rt.limiterCeilingDb = prevLimCeil;
+        }
+        applyMasterVolumeFromSettings();
+        rtSettings_.publish(extSettings_.rt);
+
+        if (auto* abXml = xml->getChildByName("OpenAMAbCompare"))
+            abSlots_.fromXml(abXml);
+
+        if (auto* apvtsXml = xml->getChildByName(apvts_.state.getType())) {
+            auto tree = juce::ValueTree::fromXml(*apvtsXml);
+            if (tree.isValid()) {
+                apvts_.replaceState(tree);
+                midiCc_.restoreState(tree);
+            }
+        }
+        if (prevLock) {
+            if (auto* mp = apvts_.getParameter("master_volume"))
+                mp->setValueNotifyingHost(prevMasterNorm);
+        }
+
+        const auto nvB64 = xml->getStringAttribute("nvramBase64");
+        if (nvB64.isNotEmpty()) {
+            juce::MemoryBlock mb;
+            if (mb.fromBase64Encoding(nvB64) && mb.getSize() >= virusa::VirusABoard::kNvramSize) {
+                std::lock_guard<std::mutex> lk(boardMutex_);
+                const auto cur = board_.captureNvramState();
+                const bool same = (cur.size() == mb.getSize() &&
+                                   std::memcmp(cur.data(), mb.getData(), cur.size()) == 0);
+                if (!same) {
+                    board_.restoreNvramState(static_cast<const uint8_t*>(mb.getData()), mb.getSize());
+                    board_.reset(true);
+                    board_.boot(8000);
+                }
+                publishSnapshotLocked();
+            }
+        }
+        // Push restored APVTS values on the next audio block without clobbering them from stale board RAM.
+        for (size_t i = 0; i < kNumKnobParams; ++i) {
+            const int initV = isZeroDefaultParam(kPanelKnobs[i]) ? static_cast<int>(kPanelKnobs[i].defaultVal) : -1;
+            lastKnobSent_[i].store(initV, std::memory_order_relaxed);
+        }
+        for (size_t i = 0; i < kNumDeepParams; ++i)
+            lastDeepSent_[i].store(-1, std::memory_order_relaxed);
+        for (size_t i = 0; i < kNumCtrlParams; ++i)
+            lastCtrlSent_[i].store(-1, std::memory_order_relaxed);
+
+        currentBank.store(std::clamp(xml->getIntAttribute("bank", 0), 0, 4), std::memory_order_relaxed);
+        currentProgram.store(std::clamp(xml->getIntAttribute("program", 0), 0, 127), std::memory_order_relaxed);
+        savedEditorW_.store(xml->getIntAttribute("editorW", 0), std::memory_order_relaxed);
+        savedEditorH_.store(xml->getIntAttribute("editorH", 0), std::memory_order_relaxed);
+
+        refreshLockedParamMask();
+        suppressApvtsPush_.store(false, std::memory_order_release);
+    }
+
+    // Must run OUTSIDE suppressMarkingDirty() scope per LastSessionState contract.
+    lastSession_.onExternalStateRestored();
+    rebuildPatchManagerBanks();
+}
+
+void OpenVirusAProcessor::applyMasterVolumeFromSettings() {
+    safetyLimiter_.setMasterVolumeDb(extSettings_.rt.masterVolumeDb);
+    safetyLimiter_.setMode(static_cast<suite::SafetyLimiter::Mode>(extSettings_.rt.limiterMode));
+    safetyLimiter_.setCeilingDb(extSettings_.rt.limiterCeilingDb);
+}
+
+void OpenVirusAProcessor::applyExtendedSettings(const suite::ExtendedSettings& next) {
+    extSettings_ = next;
+    applyMasterVolumeFromSettings();
+    rtSettings_.publish(extSettings_.rt);
+    {
+        std::lock_guard<std::mutex> lk(boardMutex_);
+        board_.setTurboMidi(extSettings_.rt.turboMidi);
+    }
+    setLatencySamples(safetyLimiter_.latencySamples());
+}
+
+suite::HardwareRomInfo OpenVirusAProcessor::buildHardwareRomInfo() const {
+    suite::HardwareRomInfo info;
+    info.isHardwareEmulator = true;
+    info.expectedFiles = "First_A_28.mid + second_A_28.mid (bundled) or Virus_A_Series_OS280-EN.zip / .bin";
+    const auto snap = getUiSnapshot();
+    info.loadedPath = loadedRomPath_;
+    info.sha256 = loadedRomSha256_;
+    char crcBuf[16];
+    std::snprintf(crcBuf, sizeof(crcBuf), "0x%08x", loadedRomCrc32_);
+    info.crc32Hex = crcBuf;
+    info.firmwareRevision = loadedRomVersion_;
+    info.dspTelemetry = juce::String::formatted("DSP56303 PC=0x%06x  MCU PC=0x%04x  UnkOps=%u  CPU=%.1f%%",
+                                                snap.dspPc, snap.mcuPc, snap.unknownOps, snap.cpuLoadPct);
+    return info;
+}
+
+bool OpenVirusAProcessor::importSysexFromFile(const juce::File& file) {
+    juce::MemoryBlock mb;
+    if (!file.loadFileAsData(mb) || mb.getSize() < 11)
+        return false;
+    const auto* bytes = static_cast<const uint8_t*>(mb.getData());
+    const size_t n = mb.getSize();
+    int imported = 0;
+    size_t i = 0;
+    while (i < n) {
+        if (bytes[i] != 0xF0) { ++i; continue; }
+        size_t end = i + 1;
+        while (end < n && bytes[end] != 0xF7) ++end;
+        if (end >= n) break;
+        const size_t frameLen = end - i + 1;
+        uint8_t bank = 0, prog = 0;
+        uint8_t patch[256]{};
+        if (parseSingleDumpSysex(bytes + i, frameLen, bank, prog, patch)) {
+            if (imported == 0) {
+                juce::MemoryBlock pmb(patch, 256);
+                applySingleEditBlock(pmb, true);
+            }
+            if ((bank == 1 || bank == 2) && prog < 128) {
+                std::lock_guard<std::mutex> lk(boardMutex_);
+                const size_t dstOff = (bank == 1 ? 0x10000u : 0x18000u) + size_t(prog) * 256u;
+                if (dstOff + 256 <= board_.nvram.size())
+                    std::memcpy(board_.nvram.data() + dstOff, patch, 256);
+            }
+            ++imported;
+        }
+        i = end + 1;
+    }
+    if (imported == 0) {
+        setToastMessage("No valid Virus A Single dumps found");
+        return false;
+    }
+    rebuildPatchManagerBanks();
+    setToastMessage("Imported " + juce::String(imported) + " patch(es)");
+    return true;
+}
+
+bool OpenVirusAProcessor::exportSingleSysex(const juce::File& file) {
+    const auto mb = captureSingleEditBlock();
+    const auto syx = makeSingleDumpSysex(0x00, 0x40, static_cast<const uint8_t*>(mb.getData()));
+    const bool ok = writeBytesAtomicSafe(file, syx.data(), syx.size());
+    setToastMessage(ok ? ("Exported " + file.getFileName()) : "Export failed");
+    return ok;
+}
+
+bool OpenVirusAProcessor::exportBankSysex(const juce::File& file, int bank0to3) {
+    const int bank = std::clamp(bank0to3, 0, 3);
+    std::vector<uint8_t> bankData(32768, 0);
+    {
+        std::lock_guard<std::mutex> lk(boardMutex_);
+        if (bank == 0 && board_.nvram.size() >= 0x18000)
+            std::memcpy(bankData.data(), board_.nvram.data() + 0x10000, 32768);
+        if (bank == 1 && board_.nvram.size() >= 0x20000)
+            std::memcpy(bankData.data(), board_.nvram.data() + 0x18000, 32768);
+        if (bank == 2 && board_.rom.flash.size() >= 0x58000)
+            std::memcpy(bankData.data(), board_.rom.flash.data() + 0x50000, 32768);
+        if (bank == 3 && board_.rom.flash.size() >= 0x60000)
+            std::memcpy(bankData.data(), board_.rom.flash.data() + 0x58000, 32768);
+    }
+    std::vector<uint8_t> all;
+    all.reserve(128 * 267);
+    for (int p = 0; p < 128; ++p) {
+        const auto syx = makeSingleDumpSysex(static_cast<uint8_t>(bank + 1),
+                                             static_cast<uint8_t>(p),
+                                             bankData.data() + size_t(p) * 256u);
+        all.insert(all.end(), syx.begin(), syx.end());
+    }
+    const bool ok = writeBytesAtomicSafe(file, all.data(), all.size());
+    setToastMessage(ok ? ("Exported bank to " + file.getFileName()) : "Bank export failed");
+    return ok;
+}
+
+bool OpenVirusAProcessor::exportNvramBackup(const juce::File& file) {
+    std::vector<uint8_t> blob;
+    {
+        std::lock_guard<std::mutex> lk(boardMutex_);
+        blob = board_.captureNvramState();
+    }
+    const bool ok = writeBytesAtomicSafe(file, blob.data(), blob.size());
+    setToastMessage(ok ? ("Saved NVRAM backup: " + file.getFileName()) : "NVRAM backup failed");
+    return ok;
+}
+
+bool OpenVirusAProcessor::importNvramBackup(const juce::File& file) {
+    juce::MemoryBlock mb;
+    if (!file.loadFileAsData(mb) || mb.getSize() < virusa::VirusABoard::kNvramSize)
+        return false;
+    {
+        std::lock_guard<std::mutex> lk(boardMutex_);
+        board_.restoreNvramState(static_cast<const uint8_t*>(mb.getData()), mb.getSize());
+        board_.reset(true);
+        board_.boot(8000);
+        publishSnapshotLocked();
+    }
+    rebuildPatchManagerBanks();
+    setToastMessage("Restored NVRAM backup");
+    return true;
+}
+
+void OpenVirusAProcessor::rebuildPatchManagerBanks() {
+    std::vector<uint8_t> ramA(32768), ramB(32768), romC(32768), romD(32768), multi(32768);
+    bool valid = false;
+    {
+        std::lock_guard<std::mutex> lk(boardMutex_);
+        valid = board_.rom.valid && board_.rom.flash.size() == virusa::VirusARomImage::kFlashSize;
+        if (valid) {
+            std::memcpy(multi.data(), board_.nvram.data() + 0x08000, 32768);
+            std::memcpy(ramA.data(), board_.nvram.data() + 0x10000, 32768);
+            std::memcpy(ramB.data(), board_.nvram.data() + 0x18000, 32768);
+            std::memcpy(romC.data(), board_.rom.flash.data() + 0x50000, 32768);
+            std::memcpy(romD.data(), board_.rom.flash.data() + 0x58000, 32768);
+        }
+    }
+    if (!valid)
+        return;
+
+    std::vector<suite::BankRecord> banks;
+    auto buildSingleBank = [&](const char* id, const char* name, int idx, suite::BankKind kind,
+                               bool ro, const std::vector<uint8_t>& buf) {
+        suite::BankRecord br;
+        br.id = id;
+        br.name = name;
+        br.kind = kind;
+        br.readOnly = ro;
+        br.originalIndex = idx;
+        br.patches.reserve(128);
+        for (int p = 0; p < 128; ++p) {
+            const uint8_t* ptr = buf.data() + size_t(p) * 256u;
+            suite::PatchRecord pr;
+            pr.uri = juce::String(id) + "::" + juce::String(p);
+            pr.bankId = id;
+            pr.bankIndex = idx;
+            pr.slotIndex = p;
+            pr.name = extractAsciiName(ptr + 240, 10);
+            const uint8_t cat1 = ptr[251] & 0x7Fu;
+            pr.nativeCategory = categoryName(cat1);
+            pr.stdCategory = suite::mapNativeCategoryToStandard(pr.nativeCategory, pr.name);
+            pr.contentHash = suite::fnv1a64(ptr, 256);
+            pr.readOnly = ro;
+            br.patches.push_back(std::move(pr));
+        }
+        banks.push_back(std::move(br));
+    };
+
+    buildSingleBank("ram_a", "Bank A (RAM)", 0, suite::BankKind::HardwareRom, false, ramA);
+    buildSingleBank("ram_b", "Bank B (RAM)", 1, suite::BankKind::HardwareRom, false, ramB);
+    buildSingleBank("rom_c", "Bank C (ROM)", 2, suite::BankKind::Factory, true, romC);
+    buildSingleBank("rom_d", "Bank D (ROM)", 3, suite::BankKind::Factory, true, romD);
+
+    suite::BankRecord mb;
+    mb.id = "multi";
+    mb.name = "Multi (RAM)";
+    mb.kind = suite::BankKind::HardwareRom;
+    mb.readOnly = false;
+    mb.originalIndex = 4;
+    mb.patches.reserve(128);
+    for (int p = 0; p < 128; ++p) {
+        const uint8_t* ptr = multi.data() + size_t(p) * 256u;
+        suite::PatchRecord pr;
+        pr.uri = "multi::" + juce::String(p);
+        pr.bankId = "multi";
+        pr.bankIndex = 4;
+        pr.slotIndex = p;
+        pr.name = extractAsciiName(ptr + 4, 10);
+        pr.nativeCategory = "Multi";
+        pr.stdCategory = "Init/Other";
+        pr.contentHash = suite::fnv1a64(ptr, 256);
+        pr.readOnly = false;
+        mb.patches.push_back(std::move(pr));
+    }
+    banks.push_back(std::move(mb));
+
+    if (userBanksRoot_.isDirectory()) {
+        int uIdx = 5;
+        for (const auto& dir : userBanksRoot_.findChildFiles(juce::File::findDirectories, false)) {
+            suite::BankRecord ub;
+            ub.id = "user_" + dir.getFileName();
+            ub.name = dir.getFileName();
+            ub.kind = suite::BankKind::User;
+            ub.readOnly = false;
+            ub.originalIndex = uIdx++;
+            ub.folderPath = dir;
+            int slot = 0;
+            for (const auto& f : dir.findChildFiles(juce::File::findFiles, false, "*.syx")) {
+                suite::PatchRecord pr;
+                pr.uri = f.getFullPathName();
+                pr.bankId = ub.id;
+                pr.bankIndex = ub.originalIndex;
+                pr.slotIndex = slot++;
+                pr.name = f.getFileNameWithoutExtension();
+                pr.stdCategory = "Init/Other";
+                pr.readOnly = false;
+                pr.sourceFile = f;
+                ub.patches.push_back(std::move(pr));
+            }
+            banks.push_back(std::move(ub));
+        }
+    }
+    patchManager_.setBanks(std::move(banks));
+}
+
+bool OpenVirusAProcessor::loadPatchRecord(const suite::PatchRecord& rec) {
+    if (rec.sourceFile.existsAsFile()) {
+        const bool ok = importSysexFromFile(rec.sourceFile);
+        if (ok) {
+            patchManager_.recordRecent(rec.uri);
+            lastSavedBlock_ = captureSingleEditBlock();
+            pushUndoSnapshot("load");
+            patchDirty_.store(false, std::memory_order_relaxed);
+        }
+        return ok;
+    }
+    if (rec.bankIndex >= 0 && rec.bankIndex <= 4 && rec.slotIndex >= 0 && rec.slotIndex < 128) {
+        uiSelectBankProgram(rec.bankIndex, rec.slotIndex);
+        patchManager_.recordRecent(rec.uri);
+        lastSavedBlock_ = captureSingleEditBlock();
+        pushUndoSnapshot("load");
+        return true;
+    }
+    return false;
+}
+
+bool OpenVirusAProcessor::saveCurrentPatchToUserBank(const juce::String& name, const juce::String& bankId) {
+    const juce::String folderName = bankId.startsWith("user_") ? bankId.substring(5) : "User";
+    const auto dir = userBanksRoot_.getChildFile(folderName);
+    dir.createDirectory();
+    const juce::String safe = juce::File::createLegalFileName(name.trim().isEmpty() ? "Untitled" : name.trim());
+    const auto dest = dir.getChildFile(safe + ".syx");
+    const bool ok = exportSingleSysex(dest);
+    if (ok) {
+        lastSavedBlock_ = captureSingleEditBlock();
+        patchDirty_.store(false, std::memory_order_relaxed);
+        rebuildPatchManagerBanks();
+    }
+    return ok;
+}
+
+void OpenVirusAProcessor::revertToSavedPatch() {
+    if (lastSavedBlock_.getSize() >= 256)
+        applySingleEditBlock(lastSavedBlock_, false);
+}
+
+void OpenVirusAProcessor::initCurrentPatch() {
+    uiSelectBankProgram(0, 127); // A127 - START -
+    setToastMessage("Loaded A127 - START - init patch");
+}
+
+void OpenVirusAProcessor::mutateCurrentPatch(float amount01) {
+    const float amt = std::clamp(amount01, 0.0f, 1.0f);
+    auto mb = captureSingleEditBlock();
+    auto* ptr = static_cast<uint8_t*>(mb.getData());
+    juce::Random rng;
+    for (const auto& k : kPanelKnobs) {
+        if (k.page != SysExPage::PageA || k.paramIdx >= 128 || midiCc_.isLocked(k.id))
+            continue;
+        if (k.paramIdx == 91 || k.paramIdx == 36 || k.paramIdx == 25)
+            continue;
+        const int cur = ptr[k.paramIdx] & 0x7F;
+        const int delta = rng.nextInt(juce::Range<int>(-static_cast<int>(amt * 36.0f),
+                                                       static_cast<int>(amt * 36.0f) + 1));
+        ptr[k.paramIdx] = static_cast<uint8_t>(std::clamp(cur + delta, 0, 127));
+    }
+    applySingleEditBlock(mb, true);
+    pushUndoSnapshot("mutate");
+    setToastMessage("Mutated patch");
+}
+
+void OpenVirusAProcessor::copyPatchToClipboard() {
+    clipboardBlock_ = captureSingleEditBlock();
+    setToastMessage("Copied patch to clipboard");
+}
+
+bool OpenVirusAProcessor::pastePatchFromClipboard() {
+    if (clipboardBlock_.getSize() < 256)
+        return false;
+    applySingleEditBlock(clipboardBlock_, true);
+    pushUndoSnapshot("paste");
+    setToastMessage("Pasted patch");
+    return true;
+}
+
+bool OpenVirusAProcessor::exportPatchPackZip(const juce::File& destZip) {
+    const auto tmp = juce::File::createTempFile("virusa_bank.syx");
+    const bool ok = exportBankSysex(tmp, currentBank.load(std::memory_order_relaxed) & 3);
+    if (!ok) {
+        tmp.deleteFile();
+        return false;
+    }
+    juce::ZipFile::Builder builder;
+    builder.addFile(tmp, 6, "OpenAM-VirusA-Bank.syx");
+    if (destZip.existsAsFile())
+        destZip.deleteFile();
+    auto out = destZip.createOutputStream();
+    const bool wrote = (out != nullptr && builder.writeToStream(*out, nullptr));
+    tmp.deleteFile();
+    setToastMessage(wrote ? ("Exported " + destZip.getFileName()) : "ZIP export failed");
+    return wrote;
+}
+
+bool OpenVirusAProcessor::createUserPatchBank(const juce::String& name) {
+    const auto safe = juce::File::createLegalFileName(name.trim().isEmpty() ? "User Bank" : name.trim());
+    const bool ok = userBanksRoot_.getChildFile(safe).createDirectory().wasOk();
+    rebuildPatchManagerBanks();
+    return ok;
+}
+
+bool OpenVirusAProcessor::renameUserPatchBank(const juce::String& bankId, const juce::String& newName) {
+    if (!bankId.startsWith("user_"))
+        return false;
+    const auto src = userBanksRoot_.getChildFile(bankId.substring(5));
+    const auto safe = juce::File::createLegalFileName(newName.trim());
+    if (!src.isDirectory() || safe.isEmpty())
+        return false;
+    const bool ok = src.moveFileTo(userBanksRoot_.getChildFile(safe));
+    rebuildPatchManagerBanks();
+    return ok;
+}
+
+bool OpenVirusAProcessor::duplicateUserPatchBank(const juce::String& bankId) {
+    if (!bankId.startsWith("user_"))
+        return false;
+    const auto src = userBanksRoot_.getChildFile(bankId.substring(5));
+    if (!src.isDirectory())
+        return false;
+    const bool ok = src.copyDirectoryTo(userBanksRoot_.getChildFile(src.getFileName() + " Copy"));
+    rebuildPatchManagerBanks();
+    return ok;
+}
+
+bool OpenVirusAProcessor::deleteUserPatchBank(const juce::String& bankId) {
+    if (!bankId.startsWith("user_"))
+        return false;
+    const auto src = userBanksRoot_.getChildFile(bankId.substring(5));
+    if (!src.isDirectory())
+        return false;
+    const bool ok = src.deleteRecursively();
+    rebuildPatchManagerBanks();
+    return ok;
+}
+
+void OpenVirusAProcessor::pushUndoSnapshot(const juce::String& groupTag) {
+    undo_.pushSnapshot(captureSingleEditBlock(), groupTag);
+    lastSession_.markDirty();
+}
+
+bool OpenVirusAProcessor::performUndo() {
+    juce::MemoryBlock mb;
+    if (!undo_.undo(mb))
+        return false;
+    applySingleEditBlock(mb, false);
+    return true;
+}
+
+bool OpenVirusAProcessor::performRedo() {
+    juce::MemoryBlock mb;
+    if (!undo_.redo(mb))
+        return false;
+    applySingleEditBlock(mb, false);
+    return true;
+}
+
+void OpenVirusAProcessor::selectAbSlot(int slot) {
+    abSlots_.selectSlot(
+        slot,
+        [this]() { return captureSingleEditBlock(); },
+        [this](const juce::MemoryBlock& mb) { applySingleEditBlock(mb, false); });
+}
+
+void OpenVirusAProcessor::copyActiveAbSlot() {
+    abSlots_.copyActiveToOther([this]() { return captureSingleEditBlock(); });
+    setToastMessage("Copied A/B comparison slot");
+}
+
+juce::AudioProcessorEditor* OpenVirusAProcessor::createEditor() {
+    return new OpenVirusAEditor(*this);
+}
+
+juce::AudioProcessor* JUCE_CALLTYPE createPluginFilter() {
+    return new OpenVirusAProcessor();
+}
