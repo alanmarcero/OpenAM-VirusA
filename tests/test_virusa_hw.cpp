@@ -246,6 +246,19 @@ void testCpuDspPrimitives() {
             d.a = 1LL << 46; d.sr = 0x0300u | virusa::Dsp56303::SR_S1; d.pc = 0x146; d.step();
             const bool euS1 = (d.sr & (virusa::Dsp56303::SR_E | virusa::Dsp56303::SR_U)) == virusa::Dsp56303::SR_E;
             check(euS0 && euS1, "DSP56303 E/U flags shift with SR_S0/SR_S1 scaling modes");
+
+            // Wave 4A regression: ADDL/SUBL intermediate left-shift overflow sets V|L
+            d.writeP(0x148, 0x200012u); d.writeP(0x149, 0x000000u); // ADDL B, A
+            d.writeP(0x14A, 0x200016u); d.writeP(0x14B, 0x000000u); // SUBL B, A
+            d.a = 0x0040000000000000LL; d.b = 0; d.sr = 0x0300u; d.pc = 0x148; d.step();
+            const bool addlStep = (d.a == -0x0080000000000000LL) &&
+                ((d.sr & (virusa::Dsp56303::SR_V | virusa::Dsp56303::SR_L)) == (virusa::Dsp56303::SR_V | virusa::Dsp56303::SR_L));
+            d.a = 0x0040000000000000LL; d.b = 0; d.sr = 0x0300u; d.pc = 0x148; d.runInstructions(1);
+            const bool addlRun = (d.a == -0x0080000000000000LL) &&
+                ((d.sr & (virusa::Dsp56303::SR_V | virusa::Dsp56303::SR_L)) == (virusa::Dsp56303::SR_V | virusa::Dsp56303::SR_L));
+            d.a = -0x0040000000000001LL; d.b = 0; d.sr = 0x0300u; d.pc = 0x14A; d.runInstructions(1);
+            const bool sublRun = ((d.sr & (virusa::Dsp56303::SR_V | virusa::Dsp56303::SR_L)) == (virusa::Dsp56303::SR_V | virusa::Dsp56303::SR_L));
+            check(addlStep && addlRun && sublRun, "DSP56303 ADDL/SUBL set V|L on intermediate left-shift overflow");
         }
 
         // Sab80c535 ORL/ANL C, bit must always fetch operand byte (no short-circuit)
