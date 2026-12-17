@@ -1040,7 +1040,13 @@ VA_COLD_ABI void Dsp56303::execParallelAlu(uint8_t aluByte, int64_t& aOut, int64
             if (updateCcr) updateCcrFromAcc(res56, false, false, true, res != res56);
             return;
         }
-        if (kkk == 2) { setDest(dIdx, doAdd56(signExt56(accD << 1), accS, false)); return; }
+        if (kkk == 2) {
+            const int64_t rawDl = static_cast<int64_t>(static_cast<uint64_t>(accD) << 1);
+            const int64_t dl = signExt56(rawDl);
+            setDest(dIdx, doAdd56(dl, accS, false));
+            if (dl != rawDl) sr |= (SR_L | (updateCcr ? SR_V : 0u));
+            return;
+        }
         if (kkk == 3) {
             setDest(dIdx, 0);
             if (updateCcr) updateCcrFromAcc(0, false, false, true, false);
@@ -1055,7 +1061,13 @@ VA_COLD_ABI void Dsp56303::execParallelAlu(uint8_t aluByte, int64_t& aOut, int64
             if (updateCcr) sr = takeA ? (sr | SR_C) : (sr & ~SR_C);
             return;
         }
-        if (kkk == 6) { setDest(dIdx, doAdd56(signExt56(accD << 1), accS, true)); return; }
+        if (kkk == 6) {
+            const int64_t rawDl = static_cast<int64_t>(static_cast<uint64_t>(accD) << 1);
+            const int64_t dl = signExt56(rawDl);
+            setDest(dIdx, doAdd56(dl, accS, true));
+            if (dl != rawDl) sr |= (SR_L | (updateCcr ? SR_V : 0u));
+            return;
+        }
         if (kkk == 7) {
             const uint32_t d1 = (~static_cast<uint32_t>((accD >> 24) & kMask24)) & kMask24;
             setDest(dIdx, (accD & ~0x0000FFFFFF000000LL) | (int64_t(d1) << 24));

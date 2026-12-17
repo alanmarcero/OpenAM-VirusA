@@ -224,7 +224,7 @@ void OpenVirusAProcessor::prepareToPlay(double sampleRate, int samplesPerBlock) 
 
 void OpenVirusAProcessor::reset() {
     safetyLimiter_.reset();
-    postFx_.prepare(hostSampleRate_);
+    postFx_.reset();
     std::lock_guard<std::mutex> lk(boardMutex_);
     releaseTrackedNotesLocked();
     for (uint8_t ch = 0; ch < 16; ++ch) {
