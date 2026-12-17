@@ -202,13 +202,15 @@ int main() {
         check(!virusa::ui::isParamMenuTrigger(makeMouse(panel, kc, juce::ModifierKeys::leftButtonModifier, kc)),
               "Plain left-click does not trigger parameter menu");
 
-        // Alt-drag must not mutate the knob value.
+        // Alt-drag must open the menu for flt_cutoff1 and never mutate the knob value.
+        panel.setSuppressNativePopup(true);
         auto* pCut = proc->apvts().getParameter("flt_cutoff1");
         const float before = pCut->getValue();
         panel.mouseDown(makeMouse(panel, kc, juce::ModifierKeys::altModifier | juce::ModifierKeys::leftButtonModifier, kc));
         panel.mouseDrag(makeMouse(panel, kc.translated(0.0f, -50.0f), juce::ModifierKeys::altModifier | juce::ModifierKeys::leftButtonModifier, kc));
         panel.mouseUp(makeMouse(panel, kc.translated(0.0f, -50.0f), juce::ModifierKeys(), kc));
-        juce::PopupMenu::dismissAllActiveMenus();
+        panel.setSuppressNativePopup(false);
+        check(panel.lastPopupParamId() == "flt_cutoff1", "Alt-click routes popup menu to flt_cutoff1");
         check(std::abs(pCut->getValue() - before) < 1e-4f, "Alt-drag does not alter knob value");
     }
 

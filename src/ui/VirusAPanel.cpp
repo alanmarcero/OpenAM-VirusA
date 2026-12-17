@@ -751,9 +751,12 @@ void VirusAPanel::mouseDown(const juce::MouseEvent& e) {
         if (isParamMenuTrigger(e)) {
             menuSuppressedDrag_ = true;
             const auto& kl = knobs_[static_cast<size_t>(kIdx)];
-            const auto area = juce::Rectangle<float>(kl.diameter, kl.diameter).withCentre({ kl.cx, kl.cy });
-            showParamContextMenu(proc_, look_, *this, logicalToScreen(area),
-                                 params::kPanelKnobs[static_cast<size_t>(kIdx)].id);
+            const auto& pid = params::kPanelKnobs[static_cast<size_t>(kIdx)].id;
+            lastPopupParamId_ = pid;
+            if (!suppressNativePopup_) {
+                const auto area = juce::Rectangle<float>(kl.diameter, kl.diameter).withCentre({ kl.cx, kl.cy });
+                showParamContextMenu(proc_, look_, *this, logicalToScreen(area), pid);
+            }
             return;
         }
         dragKind_ = DragKind::Knob;

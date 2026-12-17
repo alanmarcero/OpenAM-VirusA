@@ -48,6 +48,8 @@ public:
     void setSnapshotOverride(const OpenVirusAProcessor::UiSnapshotPod& snap, bool active);
     void setQwertyEnabled(bool enabled) noexcept { qwertyEnabled_ = enabled; }
     void setScrollWheelEnabled(bool enabled) noexcept { scrollWheelEnabled_ = enabled; }
+    void setSuppressNativePopup(bool suppress) noexcept { suppressNativePopup_ = suppress; }
+    const juce::String& lastPopupParamId() const noexcept { return lastPopupParamId_; }
     void invalidateBackdrop() { backdropCache_ = juce::Image(); }
 
     // Testable seams for QWERTY handling, input release, and layout invariants.
@@ -147,6 +149,8 @@ private:
     bool qwertyEnabled_ = true;
     bool scrollWheelEnabled_ = true;
     bool menuSuppressedDrag_ = false;
+    bool suppressNativePopup_ = false;
+    juce::String lastPopupParamId_;
 
     std::array<KnobLayout, 32> knobs_{};
     std::array<SwitchLayout, 27> switches_{};
