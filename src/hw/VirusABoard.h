@@ -120,6 +120,17 @@ private:
     uint32_t mcuFracRem_ = 0;
 
     // 4-point history per channel for zero-alloc Catmull-Rom cubic resampling
+    // plus 4-pole cascaded Butterworth anti-aliasing filter when downsampling.
+    struct BiquadCoeff {
+        float b0 = 1.0f, b1 = 0.0f, b2 = 0.0f, a1 = 0.0f, a2 = 0.0f;
+    };
+    struct BiquadState {
+        float z1 = 0.0f, z2 = 0.0f;
+    };
+    BiquadCoeff reconCoeff_[2]{};
+    BiquadState reconState_[6][2]{};
+    bool reconEnabled_ = false;
+    bool unityRate_ = false;
     float hist_[6][4]{};
     bool booted_ = false;
 

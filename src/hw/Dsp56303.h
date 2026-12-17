@@ -313,6 +313,10 @@ private:
                 pCacheExt[idx].kind = DecKind::Uncompiled;
                 pCacheExt[idx].handler = compileHandler;
             }
+            if (idx > 0 && extCodePage[(idx - 1u) >> 8] && pCacheExt[idx - 1u].kind != DecKind::Uncompiled) {
+                pCacheExt[idx - 1u].kind = DecKind::Uncompiled;
+                pCacheExt[idx - 1u].handler = compileHandler;
+            }
             return;
         }
         if (addr >= 0xFFFF80u)
@@ -346,6 +350,10 @@ private:
             if (extCodePage[idx >> 8] && pCacheExt[idx].kind != DecKind::Uncompiled) {
                 pCacheExt[idx].kind = DecKind::Uncompiled;
                 pCacheExt[idx].handler = compileHandler;
+            }
+            if (idx > 0 && extCodePage[(idx - 1u) >> 8] && pCacheExt[idx - 1u].kind != DecKind::Uncompiled) {
+                pCacheExt[idx - 1u].kind = DecKind::Uncompiled;
+                pCacheExt[idx - 1u].handler = compileHandler;
             }
             return;
         }

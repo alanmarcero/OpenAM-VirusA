@@ -3,6 +3,7 @@
 #include "hw/VirusABoard.h"
 #include "hw/VirusAHwMap.h"
 #include "hw/VirusARomLoader.h"
+#include "VirusAParams.h"
 
 #include <algorithm>
 #include <chrono>
@@ -82,6 +83,84 @@ void testCpuDspPrimitives() {
     dsp.omr |= 0x04u;
     const int32_t sin90 = static_cast<int32_t>(dsp.readY(0x0140u) << 8) >> 8;
     check(sin90 > 8388000, "DSP56303 Sine ROM Y:$0140 returns +1.0 when OMR.DE=1");
+
+    // Regression: SAB 80C535 JBC RI -> MOV A, SBUF in turboMidi must not clobber SBUF_rx
+    {
+        virusa::Sab80c535 u;
+        static const uint8_t uprog[] = {
+            0x78, 0x30,             // 00: MOV R0, #0x30 (init before enabling UART IRQ)
+            0x75, 0x98, 0x50,       // 02: MOV SCON, #0x50 (REN=1)
+            0x75, 0xA8, 0x90,       // 05: MOV IEN0, #0x90 (EA|ES)
+            0x80, 0xFE,             // 08: SJMP $
+            0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0, // 0A..22
+            // 0x0023 UART ISR: burn 12 cycles (5x PUSH) then JBC RI before MOV A, SBUF
+            0xC0, 0xD0, 0xC0, 0xE0, 0xC0, 0x82, 0xC0, 0x83, 0xC0, 0xF0, // 23..2C
+            0x10, 0x98, 0x0B,       // 2D: JBC RI, +0x0B -> 0x3B
+            0xD0, 0xF0, 0xD0, 0x83, 0xD0, 0x82, 0xD0, 0xE0, 0xD0, 0xD0, 0x32, // 30..3A RETI
+            0xE5, 0x99,             // 3B: MOV A, SBUF
+            0xF6,                   // 3D: MOV @R0, A
+            0x08,                   // 3E: INC R0
+            0x80, 0xEF              // 3F: SJMP 0x30
+        };
+        u.setCodeBus([](uint16_t a) { return (a < sizeof(uprog)) ? uprog[a] : 0x00; });
+        u.setTurboMidi(true);
+        u.queueUartRx(0x90);
+        u.queueUartRx(0x3C);
+        u.queueUartRx(0x7F);
+        for (int i = 0; i < 400; ++i) u.step();
+        check(u.iram[0x30] == 0x90 && u.iram[0x31] == 0x3C && u.iram[0x32] == 0x7F,
+              "SAB 80C535 turboMidi preserves unread SBUF_rx across JBC RI -> MOV A, SBUF");
+    }
+
+    // Regression: DSP56303 REG_A2 sign-extension, L:ea->A10 preserves A2, SR_S1 limiting, step() after runInstructions()
+    {
+        virusa::Dsp56303 d;
+        d.hi08.booting = false;
+        d.writeP(1, 0x000000u); // NOP (initializes compileHandler on first runInstructions)
+        d.pc = 1;
+        d.runInstructions(1);
+        d.a = -1LL << 48; // A2 = 0xFF
+        d.x0 = 0;
+        d.writeP(2, 0x200000u | (0x0Au << 13) | (0x04u << 8)); // MOVE A2, X0
+        d.pc = 2;
+        d.step();
+        const uint32_t a2Read = d.x0;
+        d.x0 = 0;
+        d.pc = 2;
+        d.runInstructions(1);
+        check(a2Read == 0xFFFFFFu && d.x0 == 0xFFFFFFu,
+              "DSP56303 REG_A2 sign-extends 8-bit extension to 24 bits in step() and runInstructions()");
+
+        // L:$10 -> A10 (0x409000) preserves A2 = 0xFF instead of sign-extending A1
+        d.a = -1LL << 48;
+        d.writeX(0x10, 0x123456u);
+        d.writeY(0x10, 0x789ABCu);
+        d.writeP(4, 0x409000u);
+        d.pc = 4;
+        d.runInstructions(1);
+        const bool a10Ok = (((d.a >> 48) & 0xFF) == 0xFF) &&
+                           (((d.a >> 24) & 0xFFFFFF) == 0x123456) &&
+                           ((d.a & 0xFFFFFF) == 0x789ABC);
+        check(a10Ok, "DSP56303 MOVE L:$10, A10 preserves A2 extension byte");
+
+        // SR_S1 scaling (+0x40000000000000 must saturate positive to 0x7FFFFF, not wrap negative)
+        d.sr |= virusa::Dsp56303::SR_S1;
+        d.a = 0x0040000000000000LL;
+        d.writeP(3, 0x200000u | (0x0Eu << 13) | (0x04u << 8)); // MOVE A, X0
+        d.pc = 3;
+        d.runInstructions(1);
+        check(d.x0 == 0x7FFFFFu && (d.sr & virusa::Dsp56303::SR_L) != 0,
+              "DSP56303 SR_S1 scale-up saturates +0x40000000000000 to +0x7FFFFF without sign flip");
+
+        // Unloaded-ROM renderHostBlock zero-fills outputs and tolerates null/non-positive
+        virusa::VirusABoard empty;
+        float z[4] = { 1.0f, -2.0f, 3.0f, -4.0f };
+        empty.renderHostBlock(z, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, 0);
+        empty.renderHostBlock(z, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, -5);
+        empty.renderHostBlock(z, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, 4);
+        check(z[0] == 0.0f && z[1] == 0.0f && z[2] == 0.0f && z[3] == 0.0f,
+              "VirusABoard::renderHostBlock zero-fills without ROM and guards non-positive counts");
+    }
 }
 
 void testRealRomHardware(const std::string& romPath, bool runAll512) {
@@ -189,6 +268,34 @@ void testRealRomHardware(const std::string& romPath, bool runAll512) {
         const auto dt = demo.captureTelemetry();
         check(std::string(dt.lcdLine0).find("DEMO") != std::string::npos && dPeak > 0.01f,
               "Built-in ROM Demo Song starts via CTRL+EDIT -> STORE and produces audio");
+    }
+
+    // Regression: turboMidi=true delivers Note-On, PC 127, and 267-byte Single Dump SysEx cleanly
+    {
+        virusa::VirusABoard tb;
+        tb.loadRom(rom);
+        tb.boot(8000);
+        tb.setTurboMidi(true);
+        tb.setHostSampleRate(44100.0);
+        const uint8_t on[3] = { 0x90, 60, 127 };
+        tb.pushMidiMessage(on, 3);
+        std::vector<float> tL(22050, 0.0f), tR(22050, 0.0f);
+        tb.renderHostBlock(tL.data(), tR.data(), nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, 22050);
+        float tPk = 0.0f;
+        for (float v : tL) tPk = std::max(tPk, std::abs(v));
+        const uint8_t pc127t[2] = { 0xC0, 127 };
+        tb.pushMidiMessage(pc127t, 2);
+        tb.runMs(180);
+        const bool loadedStart = std::string(tb.captureTelemetry().lcdLine0).find("START") != std::string::npos;
+        uint8_t patch[256]{};
+        std::memcpy(patch, tb.sysRam.data(), 256);
+        std::memcpy(patch + 240, "TurboTest ", 10);
+        const auto syx = virusa::params::makeSingleDumpSysex(0x00, 0x40, patch);
+        tb.pushMidiMessage(syx.data(), syx.size());
+        tb.runMs(80);
+        const bool syxOk = std::string(tb.captureTelemetry().lcdLine0).find("TurboTest") != std::string::npos;
+        check(tPk > 0.02f && loadedStart && syxOk,
+              "turboMidi=true receives Note-On, Program Change A127, and 267-byte Single Dump SysEx");
     }
 
     // Optional full 512-preset sweep (Banks A..D) checking finite bounded audio on every Single preset

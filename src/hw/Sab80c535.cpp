@@ -37,6 +37,8 @@ void Sab80c535::reset() {
     adcBusyCycles_ = 0;
     txBusyCycles_ = 0;
     rxPacingCycles_ = 0;
+    rxReadGuard_ = 0;
+    rxUnread_ = false;
     rxHead_ = 0;
     rxTail_ = 0;
 }
@@ -77,6 +79,8 @@ bool Sab80c535::queueUartRx(uint8_t byte) {
 void Sab80c535::clearUartRx() {
     rxHead_ = 0;
     rxTail_ = 0;
+    rxUnread_ = false;
+    rxReadGuard_ = 0;
 }
 
 size_t Sab80c535::pendingRxCount() const {
@@ -116,7 +120,10 @@ uint8_t Sab80c535::readDirect(uint8_t addr, bool rmw) {
         case 0x8D: return TH1;
         case 0x90: return (rmw || !p1Read_) ? P1 : static_cast<uint8_t>(P1 & p1Read_());
         case 0x98: return SCON;
-        case 0x99: return SBUF_rx;
+        case 0x99:
+            rxUnread_ = false;
+            rxReadGuard_ = 0;
+            return SBUF_rx;
         case 0x9B: return dbgUart9B;
         case 0x9C: return dbgUart9C;
         case 0x9D: return dbgUart9D;
@@ -166,7 +173,16 @@ void Sab80c535::writeDirect(uint8_t addr, uint8_t val) {
             P1 = val;
             if (p1Write_) p1Write_(P1);
             return;
-        case 0x98: SCON = val; return;
+        case 0x98:
+            // Preserve unread SBUF_rx across JBC RI -> MOV A, SBUF even when pacing expired.
+            if ((SCON & 0x01u) && !(val & 0x01u) && rxUnread_)
+                rxReadGuard_ = 16;
+            if (!(val & 0x10u)) {
+                rxUnread_ = false;
+                rxReadGuard_ = 0;
+            }
+            SCON = val;
+            return;
         case 0x99:
             SBUF_tx = val;
             txBusyCycles_ = turboMidi_ ? 16 : 320;
@@ -362,11 +378,19 @@ void Sab80c535::advancePeripherals(int cycles) {
         if (rxPacingCycles_ < 0)
             rxPacingCycles_ = 0;
     }
-    if ((SCON & 0x10u) && rxHead_ != rxTail_ && rxPacingCycles_ == 0 && (SCON & 0x01u) == 0) {
+    if (rxReadGuard_ > 0) {
+        rxReadGuard_ -= cycles;
+        if (rxReadGuard_ < 0)
+            rxReadGuard_ = 0;
+    }
+    if ((SCON & 0x10u) && rxHead_ != rxTail_ && rxPacingCycles_ == 0 &&
+        (SCON & 0x01u) == 0 && (!rxUnread_ || rxReadGuard_ == 0)) {
         SBUF_rx = rxRing_[rxTail_];
         rxTail_ = (rxTail_ + 1) % kUartQueueCap;
+        rxUnread_ = true;
+        rxReadGuard_ = 0;
         SCON |= 0x01u; // RI
-        rxPacingCycles_ = turboMidi_ ? 12 : 320;
+        rxPacingCycles_ = turboMidi_ ? 32 : 320;
     }
 }
 

@@ -121,6 +121,8 @@ private:
     int adcBusyCycles_ = 0;
     int txBusyCycles_ = 0;
     int rxPacingCycles_ = 0;
+    int rxReadGuard_ = 0;
+    bool rxUnread_ = false;
     bool turboMidi_ = false;
 
     std::array<uint8_t, kUartQueueCap> rxRing_{};
