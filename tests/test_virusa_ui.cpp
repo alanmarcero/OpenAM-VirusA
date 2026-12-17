@@ -662,6 +662,42 @@ int main() {
 
         const bool created = proc->createUserPatchBank("ValidBank");
         const bool saved = proc->saveCurrentPatchToUserBank("WarmLead", "user_ValidBank", "Lead");
+
+        // exportPatchPackZip: user bank (ignoring symlinked .syx), empty/traversal rejection, hardware bank, symlink target
+        const auto outsideSyx = outsideDir.getChildFile("Secret.syx");
+        outsideSyx.replaceWithData("secret", 6);
+        const auto symSyx = banksRoot.getChildFile("ValidBank").getChildFile("Secret.syx");
+        (void)outsideSyx.createSymbolicLink(symSyx, true);
+        const auto userZip = tmpRoot.getChildFile("valid_bank.zip");
+        const bool userZipOk = proc->exportPatchPackZip(userZip, "user_ValidBank");
+        juce::ZipFile zUser(userZip);
+        check(userZipOk && zUser.getNumEntries() == 1 &&
+                  zUser.getEntry(0)->filename == "WarmLead.syx",
+              "exportPatchPackZip archives selected user_* bank .syx files and skips symlinked .syx");
+        symSyx.deleteFile();
+        (void)proc->createUserPatchBank("EmptyBank");
+        check(!proc->exportPatchPackZip(tmpRoot.getChildFile("empty.zip"), "user_EmptyBank"),
+              "exportPatchPackZip rejects empty user_* bank");
+        check(!proc->exportPatchPackZip(tmpRoot.getChildFile("trav.zip"), "user_../outside"),
+              "exportPatchPackZip rejects traversal user_* bankId");
+        check(proc->deleteUserPatchBank("user_EmptyBank"), "deleteUserPatchBank removes EmptyBank");
+        const auto hwZip = tmpRoot.getChildFile("hw_bank.zip");
+        const bool hwZipOk = proc->exportPatchPackZip(hwZip);
+        juce::ZipFile zHw(hwZip);
+        check(hwZipOk && zHw.getNumEntries() == 1 &&
+                  zHw.getEntry(0)->filename == "OpenAM-VirusA-Bank.syx",
+              "exportPatchPackZip exports active hardware bank when bankId is omitted");
+        check(!proc->exportPatchPackZip(juce::File()) && !proc->exportPatchPackZip(tmpRoot),
+              "exportPatchPackZip rejects empty and directory targets");
+        const auto outsideZip = outsideDir.getChildFile("keep.zip");
+        outsideZip.replaceWithText("keep");
+        const auto symZip = tmpRoot.getChildFile("link.zip");
+        if (outsideZip.createSymbolicLink(symZip, true)) {
+            check(!proc->exportPatchPackZip(symZip) && outsideZip.loadFileAsString() == "keep",
+                  "exportPatchPackZip rejects symlink target without overwriting destination");
+            symZip.deleteFile();
+        }
+
         const bool badRename = proc->renameUserPatchBank("user_ValidBank", "../nope");
         const bool renamed = proc->renameUserPatchBank("user_ValidBank", "RenamedBank");
         const bool duped = proc->duplicateUserPatchBank("user_RenamedBank");

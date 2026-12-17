@@ -2540,9 +2540,40 @@ bool OpenVirusAProcessor::pastePatchFromClipboard() {
     return true;
 }
 
-bool OpenVirusAProcessor::exportPatchPackZip(const juce::File& destZip) {
-    if (destZip == juce::File())
+bool OpenVirusAProcessor::exportPatchPackZip(const juce::File& destZip, const juce::String& bankId) {
+    if (destZip == juce::File() || destZip.isDirectory() || destZip.isSymbolicLink() ||
+        hasPathTraversalChars(destZip.getFileName())) {
+        setToastMessage("ZIP export failed");
         return false;
+    }
+    auto writeZipAtomic = [&](juce::ZipFile::Builder& builder) -> bool {
+        juce::MemoryOutputStream zipOut;
+        if (!builder.writeToStream(zipOut, nullptr) || zipOut.getDataSize() == 0u)
+            return false;
+        return writeBytesAtomicSafe(destZip, zipOut.getData(), zipOut.getDataSize());
+    };
+    if (bankId.startsWith("user_")) {
+        const auto dir = resolveSafeUserBankDir(bankId);
+        if (dir == juce::File() || !dir.isDirectory() || dir.isSymbolicLink()) {
+            setToastMessage("ZIP export failed");
+            return false;
+        }
+        auto files = dir.findChildFiles(juce::File::findFiles, false, "*.syx");
+        files.sort();
+        juce::ZipFile::Builder builder;
+        int added = 0;
+        for (const auto& f : files) {
+            const auto fsz = f.getSize();
+            if (f.isSymbolicLink() || !f.isAChildOf(dir) || f.getParentDirectory() != dir ||
+                hasPathTraversalChars(f.getFileName()) || fsz <= 0 || fsz > 1024 * 1024)
+                continue;
+            builder.addFile(f, 6, f.getFileName());
+            ++added;
+        }
+        const bool wrote = (added > 0) && writeZipAtomic(builder);
+        setToastMessage(wrote ? ("Exported " + destZip.getFileName()) : "ZIP export failed");
+        return wrote;
+    }
     const int bank = std::clamp(currentBank.load(std::memory_order_relaxed), 0, 4);
     const bool isMulti = (bank == 4);
     const auto tmp = juce::File::createTempFile(isMulti ? "virusa_multi.syx" : "virusa_bank.syx");
@@ -2552,24 +2583,9 @@ bool OpenVirusAProcessor::exportPatchPackZip(const juce::File& destZip) {
         setToastMessage("ZIP export failed");
         return false;
     }
-    if (!destZip.getParentDirectory().createDirectory().wasOk()) {
-        tmp.deleteFile();
-        setToastMessage("ZIP export failed");
-        return false;
-    }
     juce::ZipFile::Builder builder;
     builder.addFile(tmp, 6, isMulti ? "OpenAM-VirusA-MultiBank.syx" : "OpenAM-VirusA-Bank.syx");
-    juce::TemporaryFile tmpZip(destZip);
-    bool wrote = false;
-    {
-        auto out = tmpZip.getFile().createOutputStream();
-        if (out != nullptr && out->openedOk()) {
-            wrote = builder.writeToStream(*out, nullptr);
-            out->flush();
-        }
-    }
-    if (wrote)
-        wrote = tmpZip.overwriteTargetFileWithTemporary();
+    const bool wrote = writeZipAtomic(builder);
     tmp.deleteFile();
     setToastMessage(wrote ? ("Exported " + destZip.getFileName()) : "ZIP export failed");
     return wrote;
