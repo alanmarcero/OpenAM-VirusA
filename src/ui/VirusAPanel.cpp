@@ -267,6 +267,19 @@ void VirusAPanel::setSnapshotOverride(const OpenVirusAProcessor::UiSnapshotPod& 
     repaint();
 }
 
+void VirusAPanel::setReducedMotion(bool reduced) {
+    if (reducedMotion_ == reduced)
+        return;
+    reducedMotion_ = reduced;
+    repaint();
+}
+
+float VirusAPanel::effectiveLfoLed(float pwm, bool reduced) noexcept {
+    if (!reduced)
+        return pwm;
+    return (pwm > 0.25f) ? 0.85f : 0.0f;
+}
+
 void VirusAPanel::resized() {
     backdropCache_ = juce::Image();
 }
@@ -608,7 +621,7 @@ void VirusAPanel::paint(juce::Graphics& g) {
         const bool hasLed = (sw.ledBit >= 0);
         const bool ledOn = hasLed && hw::isLedLit(s.ledBits, sw.ledBit);
         VirusALook::drawVirusSwitch(g, r, sw.lightGrey, down, hasLed, ledOn,
-                                    hoverSwitch_ == static_cast<int>(i));
+                                    hoverSwitch_ == static_cast<int>(i), reducedMotion_);
     }
 
     // All 32 rotating satin-black fluted knobs.
@@ -623,12 +636,12 @@ void VirusAPanel::paint(juce::Graphics& g) {
     for (const auto& led : leds_) {
         float b = 0.0f;
         if (led.pwmChannel == 1)
-            b = s.lfo1LedPwm;
+            b = effectiveLfoLed(s.lfo1LedPwm, reducedMotion_);
         if (led.pwmChannel == 2)
-            b = s.lfo2LedPwm;
+            b = effectiveLfoLed(s.lfo2LedPwm, reducedMotion_);
         if (led.ledBit >= 0)
             b = hw::isLedLit(s.ledBits, led.ledBit) ? 1.0f : 0.0f;
-        VirusALook::drawYellowLed(g, led.cx, led.cy, led.r, b);
+        VirusALook::drawYellowLed(g, led.cx, led.cy, led.r, b, reducedMotion_);
     }
 
     // Left-hand Virus kb ribbed Fatar PITCH & MOD wheels.

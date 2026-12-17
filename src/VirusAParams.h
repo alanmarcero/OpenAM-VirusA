@@ -109,15 +109,12 @@ struct DeepParamDef {
     bool        bipolar;
 };
 
-inline constexpr std::array<DeepParamDef, 56> kDeepParams = {{
+inline constexpr std::array<DeepParamDef, 55> kDeepParams = {{
     // Oscillators & Mixer Extras
     { "osc1_wave_sel",   "Osc 1 Wave Select",   "Osc & Mix",  SysExPage::PageA, 19, 0, 63,  0, false },
     { "osc1_semitone",   "Osc 1 Semitone",      "Osc & Mix",  SysExPage::PageA, 20, 0, 127, 64, true  },
     { "osc1_keyfollow",  "Osc 1 Keyfollow",     "Osc & Mix",  SysExPage::PageA, 21, 0, 127, 96, true  },
     { "osc2_wave_sel",   "Osc 2 Wave Select",   "Osc & Mix",  SysExPage::PageA, 24, 0, 63,  0, false },
-    // PageB #34 is the canonical Virus FmMode slot (PageA #29 is Osc2 FiltEnvAmount);
-    // OS 2.80 ROM has no FM Mode menu/formatter (byte is 0 across factory presets).
-    { "osc2_fm_mode",    "FM Mode",             "Osc & Mix",  SysExPage::PageB, 34, 0, 11,  0, false },
     { "sub_shape",       "Sub Osc Shape",       "Osc & Mix",  SysExPage::PageA, 35, 0, 1,   0, false },
     { "noise_volume",    "Noise Volume",        "Osc & Mix",  SysExPage::PageA, 37, 0, 127, 0, false },
     { "ringmod_volume",  "Ringmod Volume",      "Osc & Mix",  SysExPage::PageA, 38, 0, 127, 0, false },
@@ -193,7 +190,7 @@ inline constexpr std::array<DeepParamDef, 14> kControlParams = {{
     { "panorama",         "Panorama",           "Control",    SysExPage::PageA, 10,  0, 127, 64, true  },
     { "vel_filt1_env",    "Vel -> Flt1 Env",    "Control",    SysExPage::PageB, 54,  0, 127, 64, true  },
     { "vel_volume",       "Vel -> Volume",      "Control",    SysExPage::PageB, 60,  0, 127, 100, true },
-    { "global_led_mode",  "Global LED Mode",    "Control",    SysExPage::PageC, 125, 0, 2,   2, false  },
+    { "global_led_mode",  "Global LED Mode",    "Control",    SysExPage::PageC, 125, 0, 9,   2, false  },
     { "part_output_sel",  "Part Output Select", "Control",    SysExPage::PageC, 41,  0, 14,  1, false  },
 }};
 
@@ -239,6 +236,18 @@ inline std::array<uint8_t, 11> makeParamSysex(SysExPage page, uint8_t part,
         static_cast<uint8_t>(value & 0x7Fu),
         0xF7
     };
+}
+
+// True for an 11-byte Access Virus A parameter-change SysEx message (Page A/B/C: 0x70..0x72).
+inline bool isVirusParamChangeSysex(const uint8_t* data, size_t size) noexcept {
+    if (data == nullptr || size != 11u)
+        return false;
+    if (data[0] != 0xF0u || data[1] != 0x00u || data[2] != 0x20u ||
+        data[3] != 0x33u || data[4] != 0x01u || data[10] != 0xF7u)
+        return false;
+    return data[6] == static_cast<uint8_t>(SysExPage::PageA) ||
+           data[6] == static_cast<uint8_t>(SysExPage::PageB) ||
+           data[6] == static_cast<uint8_t>(SysExPage::PageC);
 }
 
 namespace detail {

@@ -290,7 +290,7 @@ void testCpuDspPrimitives() {
             check(wrapEven && wrapOdd, "DSP56303 timerHalfTick crosses 2^32 cleanly without wrap");
         }
 
-        // Regression: DSP56303 modStep preserves Rn on indexed MOVE X:(R0+1), X0 for M=0 and M=0x800003
+        // Regression: DSP56303 modStep preserves Rn on indexed MOVE X:(R0+1), X0 for M=0 and M=0x008003
         {
             virusa::Dsp56303 md;
             md.hi08.booting = false;
@@ -306,12 +306,200 @@ void testCpuDspPrimitives() {
             const bool revOk = (md.x0 == 0x2468ACu && md.r[0] == 0x000011u);
 
             md.r[0] = 0x000013u;
-            md.m[0] = 0x800003u; // multi wrap-around mod 4: (0x13 + 1) -> 0x10
+            md.m[0] = 0x008003u; // multi wrap-around mod 4 (Table 4-2): (0x13 + 1) -> 0x10
             md.x0 = 0;
             md.pc = 0x160u;
             md.runInstructions(1);
             const bool wrapOk = (md.x0 == 0x2468ACu && md.r[0] == 0x000013u);
             check(revOk && wrapOk, "DSP56303 modStep preserves Rn for reverse-carry and multi-wrap indexed MOVE");
+        }
+
+        // DSP56300FM Table 4-2: 24-bit M storage, 16-bit M16 decode in both step() and runInstructions()
+        {
+            struct AguCase {
+                uint32_t mod;
+                uint32_t startR;
+                int32_t  delta;
+                uint32_t expectedR;
+            };
+            static constexpr AguCase kCases[] = {
+                { 0x00FFFFu, 0x00FFFFu, 1,      0x010000u },
+                { 0x00FFFFu, 0xFFFFFFu, 1,      0x000000u },
+                { 0xFFFFFFu, 0x00FFFFu, 1,      0x010000u },
+                { 0x120000u, 0xAB0004u, 4,      0xAB0002u },
+                { 0x007FFFu, 0x017FFFu, 1,      0x010000u },
+                { 0x007FFFu, 0x010005u, 0x8000, 0x018005u },
+                { 0x008007u, 0x020016u, 11,     0x020011u },
+                { 0x008007u, 0x020011u, -3,     0x020016u },
+                { 0xFF8007u, 0x020010u, 8,      0x020010u },
+                { 0x800007u, 0x020010u, 8,      0x020018u },
+                { 0x008000u, 0x020010u, 1,      0x020011u },
+                { 0x008005u, 0x020015u, 1,      0x020016u },
+                { 0x00C007u, 0x020017u, 1,      0x020018u },
+                { 0x00FFFEu, 0x02FFFEu, 2,      0x030000u },
+            };
+            virusa::Dsp56303 ad;
+            ad.hi08.booting = false;
+            ad.writeP(0x164u, 0x204800u); // MOVE (R0)+N0
+            ad.writeP(0x165u, 0x000000u);
+            bool aguOk = true;
+            for (const auto& tc : kCases) {
+                for (int mode = 0; mode < 2; ++mode) {
+                    ad.m[0] = tc.mod;
+                    ad.r[0] = tc.startR;
+                    ad.n[0] = static_cast<uint32_t>(tc.delta) & virusa::Dsp56303::kMask24;
+                    ad.pc = 0x164u;
+                    if (mode == 0) ad.step();
+                    if (mode == 1) ad.runInstructions(1);
+                    if (ad.r[0] != tc.expectedR || ad.m[0] != tc.mod)
+                        aguOk = false;
+                }
+            }
+            check(aguOk, "DSP56303 AGU Table 4-2 modifier decode and 24-bit M storage match in step() and runInstructions()");
+        }
+
+        // DSP56300FM CMPU: 48-bit unsigned compare; sets C/Z/N, clears V, preserves S/L/E/U
+        {
+            using D = virusa::Dsp56303;
+            constexpr uint32_t kKeep = 0x0300u | D::SR_S | D::SR_L | D::SR_E | D::SR_U;
+            constexpr uint32_t kInitSr = kKeep | D::SR_C | D::SR_V | D::SR_Z | D::SR_N;
+            struct CmpuCase {
+                uint32_t op;
+                int64_t  aVal;
+                int64_t  bVal;
+                uint32_t x0Val;
+                uint32_t expectFlags;
+            };
+            static constexpr CmpuCase kCases[] = {
+                { 0x0C1FF0u, -0x01000000000000LL + 0x123456789ABCLL, 0x02123456789ABCLL, 0u, D::SR_Z },
+                { 0x0C1FF0u,  0x00800000000000LL,                    0LL,                0u, D::SR_N },
+                { 0x0C1FF8u,  0LL,                                   0LL,         0x800001u, D::SR_C },
+                { 0x0C1FF0u,  0LL,                                   1LL,                0u, D::SR_C | D::SR_N },
+            };
+            D cd;
+            cd.hi08.booting = false;
+            cd.writeP(0x166u, 0x000000u);
+            cd.writeP(0x167u, 0x000000u);
+            bool cmpuOk = true;
+            for (const auto& tc : kCases) {
+                cd.writeP(0x166u, tc.op);
+                for (int mode = 0; mode < 2; ++mode) {
+                    cd.a = tc.aVal;
+                    cd.b = tc.bVal;
+                    cd.x0 = tc.x0Val;
+                    cd.sr = kInitSr;
+                    cd.pc = 0x166u;
+                    if (mode == 0) cd.step();
+                    if (mode == 1) cd.runInstructions(1);
+                    if (cd.sr != (kKeep | tc.expectFlags) || cd.a != tc.aVal || cd.b != tc.bVal)
+                        cmpuOk = false;
+                }
+            }
+            check(cmpuOk, "DSP56303 CMPU performs 48-bit unsigned compare and preserves S/L/E/U");
+        }
+
+        // DSP56300FM BCLR/BSET/BCHG/BTST targeting SR: copy prior D[n] -> C before modifying D[n]
+        {
+            struct BitSrCase {
+                uint32_t op;
+                uint32_t initSr;
+                uint32_t expectSr;
+            };
+            static constexpr BitSrCase kCases[] = {
+                { 0x0AF940u, 0x0301u, 0x0300u }, // BCLR #0, SR
+                { 0x0AF960u, 0x0300u, 0x0301u }, // BSET #0, SR
+                { 0x0BF940u, 0x0301u, 0x0300u }, // BCHG #0, SR (1 -> 0)
+                { 0x0BF940u, 0x0300u, 0x0301u }, // BCHG #0, SR (0 -> 1)
+                { 0x0AF942u, 0x0304u, 0x0301u }, // BCLR #2, SR (Z=1 -> C=1, Z=0)
+                { 0x0AF962u, 0x0301u, 0x0304u }, // BSET #2, SR (Z=0 -> C=0, Z=1)
+                { 0x0BF942u, 0x0304u, 0x0301u }, // BCHG #2, SR (Z=1 -> C=1, Z=0)
+                { 0x0BF942u, 0x0301u, 0x0304u }, // BCHG #2, SR (Z=0 -> C=0, Z=1)
+                { 0x0BF962u, 0x0304u, 0x0305u }, // BTST #2, SR (Z=1 -> C=1, Z=1)
+                { 0x0BF962u, 0x0301u, 0x0300u }, // BTST #2, SR (Z=0 -> C=0, Z=0)
+            };
+            virusa::Dsp56303 bd;
+            bd.hi08.booting = false;
+            bd.writeP(0x168u, 0x000000u);
+            bd.writeP(0x169u, 0x000000u);
+            bool bitSrOk = true;
+            for (const auto& tc : kCases) {
+                bd.writeP(0x168u, tc.op);
+                for (int mode = 0; mode < 2; ++mode) {
+                    bd.sr = tc.initSr;
+                    bd.pc = 0x168u;
+                    if (mode == 0) bd.step();
+                    if (mode == 1) bd.runInstructions(1);
+                    if (bd.sr != tc.expectSr)
+                        bitSrOk = false;
+                }
+            }
+            check(bitSrOk, "DSP56303 BCLR/BSET/BCHG/BTST on SR copy prior bit to C before updating SR");
+        }
+
+        // SAB 80C535 Timer 2: T2PS prescaler (fosc/12 vs fosc/24) and T2I modes (0..3)
+        {
+            virusa::Sab80c535 t2;
+            uint8_t extP1 = 0xFFu;
+            uint8_t t2Prog[4] = { 0x00u, 0x00u, 0x00u, 0x00u };
+            t2.setCodeBus([&](uint16_t addr) { return (addr < sizeof(t2Prog)) ? t2Prog[addr] : 0x00u; });
+            t2.setPort1Callbacks([&]() { return extP1; }, {});
+            auto stepNops = [&](int count) {
+                for (int i = 0; i < count; ++i)
+                    t2.step();
+            };
+
+            // Stopped (T2I=0, with T2PS=0 and T2PS=1)
+            t2.reset(); t2.T2CON = 0x00u; stepNops(4);
+            t2.T2CON = 0x80u; stepNops(4);
+            const bool t2StopOk = (t2.TL2 == 0u && t2.TH2 == 0u);
+
+            // Timer mode (T2I=1): T2PS=0 (fosc/12) and T2PS=1 (fosc/24 with remainder carry)
+            t2.reset(); t2.T2CON = 0x01u; stepNops(5);
+            const bool t2Div12Ok = (t2.TL2 == 5u && t2.TH2 == 0u);
+            t2.reset(); t2.T2CON = 0x81u; stepNops(5);
+            const uint8_t after5 = t2.TL2;
+            stepNops(1);
+            const uint8_t after6 = t2.TL2;
+            stepNops(1); // leave t2PrescaleRem_ == 1 before reset()
+            t2.reset(); t2.T2CON = 0x81u; stepNops(1);
+            const bool t2Div24Ok = (after5 == 2u && after6 == 3u && t2.TL2 == 0u);
+
+            // Event counter (T2I=2): P1.7/T2 1->0 falling edge only, bypassing T2PS, no phantom edge on entry
+            t2.reset();
+            extP1 = 0x7Fu;
+            t2Prog[0] = 0x75u; t2Prog[1] = 0xC8u; t2Prog[2] = 0x02u; // MOV T2CON, #0x02 while P1.7 already low
+            t2.step();
+            const uint8_t cNoPhantom = t2.TL2;
+            t2Prog[0] = 0x00u; t2Prog[1] = 0x00u; t2Prog[2] = 0x00u;
+            extP1 = 0xFFu; stepNops(1);
+            extP1 = 0x7Fu; stepNops(1);
+            const uint8_t cEdge1 = t2.TL2;
+            stepNops(2);
+            const uint8_t cHeldLow = t2.TL2;
+            t2.T2CON = 0x82u; // T2PS=1 must not divide external counter edges
+            extP1 = 0xFFu; stepNops(1);
+            extP1 = 0x7Fu; stepNops(1);
+            const uint8_t cEdge2 = t2.TL2;
+            t2.reset(); // restores t2PrevPinHigh_ = true
+            extP1 = 0x7Fu; t2.T2CON = 0x02u; stepNops(1);
+            const bool t2CntOk = (cNoPhantom == 0u && cEdge1 == 1u && cHeldLow == 1u && cEdge2 == 2u && t2.TL2 == 1u);
+
+            // Gated timer (T2I=3): runs while P1.7 high, pauses while low, preserves T2PS remainder
+            t2.reset(); t2.T2CON = 0x03u;
+            extP1 = 0x7Fu; stepNops(3);
+            const uint8_t gLow0 = t2.TL2;
+            extP1 = 0xFFu; stepNops(3);
+            const uint8_t gHigh3 = t2.TL2;
+            extP1 = 0x7Fu; stepNops(2);
+            const uint8_t gLow3 = t2.TL2;
+            t2.reset(); t2.T2CON = 0x83u;
+            extP1 = 0xFFu; stepNops(1); // odd cycle -> rem=1, TL2=0
+            extP1 = 0x7Fu; stepNops(3); // paused -> rem stays 1
+            extP1 = 0xFFu; stepNops(1); // rem=1 + 1 -> TL2=1
+            const bool t2GateOk = (gLow0 == 0u && gHigh3 == 3u && gLow3 == 3u && t2.TL2 == 1u);
+
+            check(t2StopOk && t2Div12Ok && t2Div24Ok && t2CntOk && t2GateOk,
+                  "SAB 80C535 Timer 2 implements T2PS (fosc/12, fosc/24) and T2I modes 0..3");
         }
 
         // Regression: dispatchInterruptVector runs w1 when w0 is a non-taken 1-word JScc

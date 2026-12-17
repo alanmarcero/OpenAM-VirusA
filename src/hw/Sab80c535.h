@@ -128,6 +128,7 @@ private:
     bool rxUnread_ = false;
     bool turboMidi_ = false;
     uint8_t t2PrescaleRem_ = 0;
+    bool t2PrevPinHigh_ = true;
 
     std::array<uint8_t, kUartQueueCap> rxRing_{};
     size_t rxHead_ = 0;
@@ -166,6 +167,10 @@ private:
             IEN0 & (tcon | ((SCON & 0x03u) ? 0x10u : 0u) | ((IRCON & 0xC0u) ? 0x20u : 0u)));
         const uint8_t en1 = static_cast<uint8_t>((IEN1 & IRCON & 0x01u) << 6);
         return static_cast<uint8_t>(en0 | en1);
+    }
+    bool sampleT2PinHigh() const {
+        const uint8_t pin = p1Read_ ? static_cast<uint8_t>(P1 & p1Read_()) : P1;
+        return (pin & 0x80u) != 0u;
     }
     void advancePeripherals(int cycles);
     bool checkInterrupts(int& cyclesOut);

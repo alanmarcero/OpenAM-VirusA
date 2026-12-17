@@ -27,7 +27,12 @@ constexpr int kModeToSingleDelayMs = 60;        // Settle gap after PageC 0x7A=0
 constexpr int kModeToMultiDelayMs = 400;        // OS 2.80 loads all 16 Multi parts (~335 ms) after PageC 0x7A=2
 constexpr size_t kSysRamModeOffset = 0x7F02u;   // Live OS 2.80 mode: 0=Single, 1=Multi-Single, 2=Multi
 constexpr size_t kSysRamPart0OutSelOffset = 0x12B0u; // Multi edit buffer Part 1 Output Select (PageC #41)
+constexpr size_t kSysRamMultiPrgChgOffset = 0x2456u; // Global MIDI MultiPrgChg (PageC #86)
 constexpr uint8_t kPageCPartOutputSelIdx = 41u;
+constexpr uint8_t kPageCMultiPrgChgIdx = 86u;
+constexpr int kMultiPcEnableTimeoutMs = 200;    // Max wait for OS 2.80 to commit PageC #86=1 before sending 0xC0
+constexpr int kMultiPcRestoreTurboMs = 200;     // Drain delay after UI Multi PC before restoring MultiPrgChg=0
+constexpr int kMultiPcRestoreSlowMs = 450;
 constexpr int16_t kForceResendSyncVal = -2;
 
 template <size_t N>
@@ -287,6 +292,7 @@ OpenVirusAProcessor::OpenVirusAProcessor()
         extSettings_.qwertyCaptureEnabled = true;
 
     lastTurboMidi_ = extSettings_.rt.turboMidi;
+    midiOutWasEnabled_ = extSettings_.rt.midiOutEnabled;
     rtSettings_.publish(extSettings_.rt);
     safetyLimiter_.prepare(hostSampleRate_);
     postFx_.prepare(hostSampleRate_);
@@ -418,6 +424,7 @@ void OpenVirusAProcessor::resetModeAndEditStateLocked() noexcept {
     pendingModeSwitch_ = false;
     pendingProgramAfterMode_ = false;
     pendingProgDelaySamples_ = 0;
+    resetMultiPcStateLocked();
 
     const uint64_t curEditSeq = pendingEditSeq_.load(std::memory_order_acquire);
     lastQueuedEditSeq_ = curEditSeq;
@@ -481,19 +488,26 @@ void OpenVirusAProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::M
 
     keyboardState.processNextMidiBuffer(midiMessages, 0, numSamples, true);
 
+    const bool wantMidiOut = rt.midiOutEnabled;
+    if (wantMidiOut != midiOutWasEnabled_) {
+        midiOutFramer_.reset();
+        midiOutWasEnabled_ = wantMidiOut;
+    }
     midiOut_.clear();
     midiOutBytesUsed_ = 0;
-    board_.setMidiOutCallback([this](uint8_t byte) {
-        midiOutFramer_.pushByte(byte, 0, [this](const uint8_t* data, int n, int pos) {
-            if (data == nullptr || n <= 0)
-                return;
-            const size_t needed = static_cast<size_t>(n) + 16u;
-            if (midiOutBytesUsed_ + needed > kMidiOutReserveBytes)
-                return;
-            midiOut_.addEvent(data, n, pos);
-            midiOutBytesUsed_ += needed;
+    if (wantMidiOut) {
+        board_.setMidiOutCallback([this](uint8_t byte) {
+            midiOutFramer_.pushByte(byte, 0, [this](const uint8_t* data, int n, int pos) {
+                if (data == nullptr || n <= 0)
+                    return;
+                const size_t needed = static_cast<size_t>(n) + 16u;
+                if (midiOutBytesUsed_ + needed > kMidiOutReserveBytes)
+                    return;
+                midiOut_.addEvent(data, n, pos);
+                midiOutBytesUsed_ += needed;
+            });
         });
-    });
+    }
     const ScopedMidiOutCallback clearMidiOut{ board_ };
 
     // Push any queued 267-byte Single dump before UI commands so audition notes/edits follow the new patch.
@@ -511,6 +525,13 @@ void OpenVirusAProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::M
         if (rt.midiChannelFilter > 0 && ch1 > 0 && ch1 != rt.midiChannelFilter)
             continue;
         const uint8_t status = stByte & 0xF0u;
+        // OS 2.80 maps CC 6/38/98/99 directly to Page A (no NRPN), so only gate Virus SysEx param changes.
+        if (isVirusParamChangeSysex(raw, static_cast<size_t>(len))) {
+            if (!rt.nrpnEnabled)
+                continue;
+            if (raw[6] == static_cast<uint8_t>(SysExPage::PageC) && raw[8] == kPageCMultiPrgChgIdx)
+                resetMultiPcStateLocked();
+        }
         if (rt.ignoreProgramChange && status == 0xC0u && len >= 2)
             continue;
         if (status == 0xB0u && len >= 3) {
@@ -542,6 +563,22 @@ void OpenVirusAProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::M
                 static_cast<uint8_t>(suite::shapeVelocity127(raw[2] & 0x7Fu, rt.velocityCurve))
             };
             trackMidiEventLocked(shaped, 3);
+            board_.pushMidiMessage(shaped, 3);
+            continue;
+        }
+        if (status == 0xD0u && len >= 2 && std::abs(rt.aftertouchCurve) > 1e-4f) {
+            const uint8_t shaped[2] = {
+                stByte,
+                static_cast<uint8_t>(suite::shapeVelocity127(raw[1] & 0x7Fu, rt.aftertouchCurve))
+            };
+            board_.pushMidiMessage(shaped, 2);
+            continue;
+        }
+        if (status == 0xA0u && len >= 3 && std::abs(rt.aftertouchCurve) > 1e-4f) {
+            const uint8_t shaped[3] = {
+                stByte, static_cast<uint8_t>(raw[1] & 0x7Fu),
+                static_cast<uint8_t>(suite::shapeVelocity127(raw[2] & 0x7Fu, rt.aftertouchCurve))
+            };
             board_.pushMidiMessage(shaped, 3);
             continue;
         }
@@ -672,6 +709,7 @@ void OpenVirusAProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::M
                 buffer.clear(ch, 0, numSamples);
         }
         advanceModeSwitchLocked(numSamples);
+        advanceMultiPcRestoreLocked(numSamples);
         advanceEditSettleLocked(numSamples);
     }
     if (!canRender) {
@@ -681,7 +719,7 @@ void OpenVirusAProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::M
 
     board_.setMidiOutCallback(nullptr);
     midiMessages.clear();
-    if (!midiOut_.isEmpty())
+    if (wantMidiOut && !midiOut_.isEmpty())
         midiMessages.addEvents(midiOut_, 0, -1, 0);
 
     peak1L_ = std::max(blkP1L, peak1L_ * 0.88f);
@@ -808,6 +846,8 @@ void OpenVirusAProcessor::flushCommandsLocked() {
                 const auto page = static_cast<SysExPage>(cmd.a);
                 if (!isValidParamPage(page) || cmd.c < 0 || cmd.c >= 128)
                     break;
+                if (page == SysExPage::PageC && cmd.c == kPageCMultiPrgChgIdx)
+                    resetMultiPcStateLocked();
                 const auto syx = makeParamSysex(page,
                                                 static_cast<uint8_t>(cmd.b),
                                                 static_cast<uint8_t>(cmd.c),
@@ -834,6 +874,11 @@ void OpenVirusAProcessor::flushCommandsLocked() {
                 pendingProgDelaySamples_ = 0;
 
                 if (bank < 4) {
+                    multiPcTargetProg_ = -1;
+                    if (multiPcState_ == MultiPcState::PendingEnable) {
+                        multiPcState_ = MultiPcState::PendingRestore;
+                        multiPcRestoreSamples_ = 0;
+                    }
                     if (wasWaitingSingle) {
                         pendingProgramAfterMode_ = true;
                         pendingTargetBank_ = bank;
@@ -871,8 +916,7 @@ void OpenVirusAProcessor::flushCommandsLocked() {
                                           (board_.sysRam[kSysRamModeOffset] & 0x7Fu) == 2u;
                 if (alreadyMulti) {
                     inMultiMode_ = true;
-                    const uint8_t pc[2] = { 0xC0, static_cast<uint8_t>(prog) };
-                    board_.pushMidiMessage(pc, 2);
+                    sendUiMultiProgramChangeLocked(prog);
                     break;
                 }
                 if (modeCooldownSamples_ > 0) {
@@ -931,8 +975,79 @@ void OpenVirusAProcessor::advanceModeSwitchLocked(int numSamples) {
         board_.pushMidiMessage(msg, 5);
         return;
     }
-    const uint8_t pc[2] = { 0xC0, static_cast<uint8_t>(pendingTargetProg_) };
-    board_.pushMidiMessage(pc, 2);
+    sendUiMultiProgramChangeLocked(pendingTargetProg_);
+}
+
+void OpenVirusAProcessor::resetMultiPcStateLocked() noexcept {
+    multiPcState_ = MultiPcState::Idle;
+    multiPcRestoreSamples_ = 0;
+    multiPcTargetProg_ = -1;
+}
+
+void OpenVirusAProcessor::sendUiMultiProgramChangeLocked(int prog) {
+    const int clamped = std::clamp(prog, 0, 127);
+    if (multiPcState_ == MultiPcState::PendingEnable || multiPcState_ == MultiPcState::SettlingRestore) {
+        multiPcTargetProg_ = clamped;
+        return;
+    }
+    const bool multiPcEnabled = board_.sysRam.size() <= kSysRamMultiPrgChgOffset ||
+                                (board_.sysRam[kSysRamMultiPrgChgOffset] & 0x7Fu) != 0u;
+    if (multiPcState_ == MultiPcState::PendingRestore || multiPcEnabled) {
+        if (multiPcState_ == MultiPcState::PendingRestore)
+            multiPcRestoreSamples_ = msToSamplesLocked(lastTurboMidi_ ? kMultiPcRestoreTurboMs : kMultiPcRestoreSlowMs);
+        const uint8_t pc[2] = { 0xC0u, static_cast<uint8_t>(clamped) };
+        board_.pushMidiMessage(pc, 2);
+        return;
+    }
+    // OS 2.80 commits PageC #86 asynchronously (~2-4 ms); wait for sysRam[0x2456] before sending 0xC0.
+    const auto enable = makeParamSysex(SysExPage::PageC, 0x00, kPageCMultiPrgChgIdx, 1u);
+    if (!board_.mcu.queueUartRxMessage(enable.data(), enable.size()))
+        return;
+    multiPcState_ = MultiPcState::PendingEnable;
+    multiPcTargetProg_ = clamped;
+    multiPcRestoreSamples_ = msToSamplesLocked(kMultiPcEnableTimeoutMs);
+}
+
+void OpenVirusAProcessor::advanceMultiPcRestoreLocked(int numSamples) {
+    if (!board_.isBooted() || multiPcState_ == MultiPcState::Idle ||
+        pendingModeSwitch_ || pendingProgramAfterMode_) {
+        return;
+    }
+    const bool multiPcEnabled = board_.sysRam.size() > kSysRamMultiPrgChgOffset &&
+                                (board_.sysRam[kSysRamMultiPrgChgOffset] & 0x7Fu) != 0u;
+    multiPcRestoreSamples_ -= numSamples;
+    if (multiPcState_ == MultiPcState::PendingEnable) {
+        if (!multiPcEnabled && multiPcRestoreSamples_ > 0)
+            return;
+        if (multiPcEnabled && multiPcTargetProg_ >= 0 && inMultiMode_) {
+            const uint8_t pc[2] = { 0xC0u, static_cast<uint8_t>(multiPcTargetProg_) };
+            board_.pushMidiMessage(pc, 2);
+        }
+        multiPcTargetProg_ = -1;
+        multiPcState_ = MultiPcState::PendingRestore;
+        multiPcRestoreSamples_ = multiPcEnabled
+            ? msToSamplesLocked(lastTurboMidi_ ? kMultiPcRestoreTurboMs : kMultiPcRestoreSlowMs)
+            : 0;
+        return;
+    }
+    if (multiPcState_ == MultiPcState::SettlingRestore) {
+        if (multiPcEnabled && multiPcRestoreSamples_ > 0)
+            return;
+        const int nextProg = multiPcTargetProg_;
+        resetMultiPcStateLocked();
+        if (nextProg >= 0 && inMultiMode_)
+            sendUiMultiProgramChangeLocked(nextProg);
+        return;
+    }
+    if (multiPcRestoreSamples_ > 0)
+        return;
+    if (board_.mcu.pendingRxCount() != 0 && multiPcRestoreSamples_ > -msToSamplesLocked(250))
+        return;
+    const auto restore = makeParamSysex(SysExPage::PageC, 0x00, kPageCMultiPrgChgIdx, 0u);
+    if (!board_.mcu.queueUartRxMessage(restore.data(), restore.size()))
+        return;
+    multiPcState_ = MultiPcState::SettlingRestore;
+    multiPcRestoreSamples_ = msToSamplesLocked(lastTurboMidi_ ? 30 : 80);
 }
 
 void OpenVirusAProcessor::advanceEditSettleLocked(int numSamples) {

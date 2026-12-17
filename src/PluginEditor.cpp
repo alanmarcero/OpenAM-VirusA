@@ -95,12 +95,17 @@ bool isSupportedDropFile(const juce::String& path) {
 }
 
 bool panelVisualsChanged(const OpenVirusAProcessor::UiSnapshotPod& a,
-                         const OpenVirusAProcessor::UiSnapshotPod& b) noexcept {
+                         const OpenVirusAProcessor::UiSnapshotPod& b,
+                         bool reducedMotion) noexcept {
     if (a.ledBits != b.ledBits || a.lcdDisplayOn != b.lcdDisplayOn ||
         a.heldNotesLo != b.heldNotesLo || a.heldNotesHi != b.heldNotesHi)
         return true;
-    if (std::abs(a.lfo1LedPwm - b.lfo1LedPwm) > 0.004f ||
-        std::abs(a.lfo2LedPwm - b.lfo2LedPwm) > 0.004f ||
+    const float aLfo1 = virusa::ui::VirusAPanel::effectiveLfoLed(a.lfo1LedPwm, reducedMotion);
+    const float bLfo1 = virusa::ui::VirusAPanel::effectiveLfoLed(b.lfo1LedPwm, reducedMotion);
+    const float aLfo2 = virusa::ui::VirusAPanel::effectiveLfoLed(a.lfo2LedPwm, reducedMotion);
+    const float bLfo2 = virusa::ui::VirusAPanel::effectiveLfoLed(b.lfo2LedPwm, reducedMotion);
+    if (std::abs(aLfo1 - bLfo1) > 0.004f ||
+        std::abs(aLfo2 - bLfo2) > 0.004f ||
         std::abs(a.pitchBend - b.pitchBend) > 0.002f ||
         std::abs(a.modWheel - b.modWheel) > 0.002f)
         return true;
@@ -188,6 +193,8 @@ OpenVirusAEditor::~OpenVirusAEditor() {
 void OpenVirusAEditor::applyUiPreferences(const suite::ExtendedSettings& settings) {
     panel_.setQwertyEnabled(settings.qwertyCaptureEnabled);
     panel_.setScrollWheelEnabled(settings.scrollWheelEnabled);
+    reducedMotion_ = settings.reducedMotion;
+    panel_.setReducedMotion(settings.reducedMotion);
     if (settings.tooltipsEnabled && tooltipWindow_ == nullptr)
         tooltipWindow_ = std::make_unique<juce::TooltipWindow>(this, kTooltipDelayMs);
     if (!settings.tooltipsEnabled)
@@ -587,7 +594,7 @@ void OpenVirusAEditor::timerCallback() {
     }
 
     const auto snap = proc_.getUiSnapshot();
-    const bool panelChanged = panelVisualsChanged(lastSnap_, snap);
+    const bool panelChanged = panelVisualsChanged(lastSnap_, snap, reducedMotion_);
     const bool meterChanged = (std::abs(lastSnap_.peakOut1L - snap.peakOut1L) > 0.01f ||
                                std::abs(lastSnap_.peakOut1R - snap.peakOut1R) > 0.01f);
     const bool toastChanged = (std::strncmp(lastSnap_.statusToast, snap.statusToast, sizeof(snap.statusToast)) != 0);
@@ -769,6 +776,15 @@ void OpenVirusAEditor::toggleSettingsDialog() {
         applyUiPreferences(next);
     };
     cb.onSaveDefaults = [this]() { proc_.getExtendedSettings().saveDefaults("OpenAM-VirusA"); };
+    cb.onSaveCcProfile = [this](const juce::File& file) {
+        const auto dest = file.hasFileExtension(".oamcc") ? file : file.withFileExtension(".oamcc");
+        const bool ok = proc_.midiCc().saveProfile(dest);
+        proc_.setToastMessage(ok ? ("Saved CC profile: " + dest.getFileName()) : "Failed to save CC profile");
+    };
+    cb.onLoadCcProfile = [this](const juce::File& file) {
+        const bool ok = proc_.midiCc().loadProfile(file);
+        proc_.setToastMessage(ok ? ("Loaded CC profile: " + file.getFileName()) : "Failed to load CC profile");
+    };
     cb.onClose = [this]() {
         if (settingsOverlay_ != nullptr)
             settingsOverlay_->setVisible(false);

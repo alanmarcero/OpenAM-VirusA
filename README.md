@@ -25,7 +25,7 @@ Hardware-emulated **Access Virus A Keyboard (OS 2.80)** synthesizer plugin and s
 
 ## Plugin Identifiers
 
-- **Formats:** Windows (`VST3`, `CLAP`, `Standalone`), macOS Universal `arm64;x86_64` (`VST3`, `AU`, `CLAP`, `Standalone`, `.pkg`), Linux (`VST3`, `LV2`, `CLAP`, `Standalone`)
+- **Formats:** Windows (`VST3`, `CLAP`, `Standalone`), macOS 11.0+ Universal `arm64;x86_64` (`VST3`, `AU`, `CLAP`, `Standalone`, `.pkg`), Linux (`VST3`, `LV2`, `CLAP`, `Standalone`)
 - **AU Type / Subtype / Manufacturer:** `aumu VirA Amrc`
 - **CLAP / Bundle ID:** `com.alanmarcero.openamvirusa`
 

@@ -640,7 +640,8 @@ void VirusALook::drawSwitchWell(juce::Graphics& g, juce::Rectangle<float> bounds
     g.drawRoundedRectangle(bounds.reduced(0.4f), 2.2f, 0.9f);
 }
 
-void VirusALook::drawYellowLed(juce::Graphics& g, float cx, float cy, float radius, float brightness01) {
+void VirusALook::drawYellowLed(juce::Graphics& g, float cx, float cy, float radius, float brightness01,
+                               bool reducedBloom) {
     const float b = std::clamp(brightness01, 0.0f, 1.0f);
 
     // Dark recessed LED collar bezel.
@@ -656,16 +657,19 @@ void VirusALook::drawYellowLed(juce::Graphics& g, float cx, float cy, float radi
     g.fillEllipse(cx - radius, cy - radius, radius * 2.0f, radius * 2.0f);
 
     if (b > 0.01f) {
-        // Tier 3: wide warm amber-yellow chassis light spill tinting adjacent crimson/charcoal steel.
-        const float rSpill = radius * (3.9f + 2.0f * b);
-        juce::ColourGradient spill(col::ledSpill.withAlpha(0.29f * b), cx, cy,
-                                   col::ledSpill.withAlpha(0.0f), cx + rSpill, cy, true);
-        g.setGradientFill(spill);
-        g.fillEllipse(cx - rSpill, cy - rSpill, rSpill * 2.0f, rSpill * 2.0f);
+        if (!reducedBloom) {
+            // Tier 3: wide warm amber-yellow chassis light spill tinting adjacent crimson/charcoal steel.
+            const float rSpill = radius * (3.9f + 2.0f * b);
+            juce::ColourGradient spill(col::ledSpill.withAlpha(0.29f * b), cx, cy,
+                                       col::ledSpill.withAlpha(0.0f), cx + rSpill, cy, true);
+            g.setGradientFill(spill);
+            g.fillEllipse(cx - rSpill, cy - rSpill, rSpill * 2.0f, rSpill * 2.0f);
+        }
 
-        // Tier 2: vivid golden-yellow radial aura.
-        const float rAura = radius * (1.85f + 0.75f * b);
-        juce::ColourGradient aura(col::ledAura.withAlpha(0.68f * b), cx, cy,
+        // Tier 2: golden-yellow radial aura (damped when reduced motion is enabled).
+        const float rAura = radius * (reducedBloom ? (1.25f + 0.20f * b) : (1.85f + 0.75f * b));
+        const float auraAlpha = (reducedBloom ? 0.24f : 0.68f) * b;
+        juce::ColourGradient aura(col::ledAura.withAlpha(auraAlpha), cx, cy,
                                   col::ledAura.withAlpha(0.0f), cx + rAura, cy, true);
         g.setGradientFill(aura);
         g.fillEllipse(cx - rAura, cy - rAura, rAura * 2.0f, rAura * 2.0f);
@@ -688,7 +692,8 @@ void VirusALook::drawYellowLed(juce::Graphics& g, float cx, float cy, float radi
 }
 
 void VirusALook::drawVirusSwitch(juce::Graphics& g, juce::Rectangle<float> bounds,
-                                 bool lightGrey, bool pressed, bool hasLed, bool ledOn, bool hovered) {
+                                 bool lightGrey, bool pressed, bool hasLed, bool ledOn, bool hovered,
+                                 bool reducedBloom) {
     // Tight shadow inside shared Schadow switch well.
     g.setColour(juce::Colours::black.withAlpha(0.88f));
     g.fillRoundedRectangle(bounds.expanded(0.8f), 2.0f);
@@ -733,7 +738,8 @@ void VirusALook::drawVirusSwitch(juce::Graphics& g, juce::Rectangle<float> bound
     }
 
     if (hasLed)
-        drawYellowLed(g, cap.getCentreX(), face.getY() + face.getHeight() * 0.24f, 3.3f, ledOn ? 1.0f : 0.0f);
+        drawYellowLed(g, cap.getCentreX(), face.getY() + face.getHeight() * 0.24f, 3.3f, ledOn ? 1.0f : 0.0f,
+                      reducedBloom);
 }
 
 void VirusALook::drawVirusLcd(juce::Graphics& g, juce::Rectangle<float> bezel,

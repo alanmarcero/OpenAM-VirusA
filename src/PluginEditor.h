@@ -116,6 +116,7 @@ private:
     bool lastBootedUi_ = false;
     bool lastCanUndo_ = false;
     bool lastCanRedo_ = false;
+    bool reducedMotion_ = false;
     std::array<uint8_t, 10> lastPatchName_{};
     uint64_t auditionGen_ = 0;
     bool auditionNoteActive_ = false;

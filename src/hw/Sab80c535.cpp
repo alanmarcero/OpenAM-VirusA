@@ -41,6 +41,7 @@ void Sab80c535::reset() {
     rxReadGuard_ = 0;
     rxUnread_ = false;
     t2PrescaleRem_ = 0;
+    t2PrevPinHigh_ = true;
     rxHead_ = 0;
     rxTail_ = 0;
 }
@@ -224,8 +225,12 @@ void Sab80c535::writeDirect(uint8_t addr, uint8_t val) {
         case 0xB9: IP1 = val; return;
         case 0xC0: IRCON = val; return;
         case 0xC8:
+            // Avoid a phantom falling edge when entering counter mode while P1.7/T2 is already low.
+            if ((val & 0x03u) == 2u && (T2CON & 0x03u) != 2u)
+                t2PrevPinHigh_ = sampleT2PinHigh();
             T2CON = val;
-            if ((val & 0x03u) <= 1u) t2PrescaleRem_ = 0;
+            if ((val & 0x03u) == 0u || (val & 0x80u) == 0u)
+                t2PrescaleRem_ = 0;
             return;
         case 0xCA: CRCL = val; return;
         case 0xCB: CRCH = val; return;
@@ -360,16 +365,27 @@ void Sab80c535::advancePeripherals(int cycles) {
         }
     }
 
-    // SAB 80C535 Timer 2 (T2CON.0 = T2I0: 01 = fosc/12 = 1 MHz, 10 = fosc/24 = 0.5 MHz)
+    // SAB 80C535 Timer 2 (T2CON.7 = T2PS: 0 = fosc/12, 1 = fosc/24;
+    // T2CON.1:0 = T2I: 0 = stopped, 1 = timer, 2 = counter on P1.7/T2 1->0 edge, 3 = gated timer while P1.7/T2 high).
+    const bool t2PinHigh = sampleT2PinHigh();
+    const bool t2FallingEdge = t2PrevPinHigh_ && !t2PinHigh;
+    t2PrevPinHigh_ = t2PinHigh;
     const uint8_t t2i = T2CON & 0x03u;
-    if (t2i != 0) {
-        uint32_t stepT2 = static_cast<uint32_t>(cycles);
-        if (t2i != 1) {
-            const uint32_t acc = uint32_t(t2PrescaleRem_) + static_cast<uint32_t>(cycles);
-            stepT2 = acc >> 1;
-            t2PrescaleRem_ = static_cast<uint8_t>(acc & 1u);
+    if (t2i != 0u) {
+        uint32_t stepT2 = 0u;
+        if (t2i == 2u)
+            stepT2 = t2FallingEdge ? 1u : 0u;
+        if (t2i == 1u || (t2i == 3u && t2PinHigh)) {
+            const uint32_t uCyc = static_cast<uint32_t>(cycles);
+            if ((T2CON & 0x80u) != 0u) {
+                const uint32_t acc = uint32_t(t2PrescaleRem_) + uCyc;
+                stepT2 = acc >> 1;
+                t2PrescaleRem_ = static_cast<uint8_t>(acc & 1u);
+            }
+            if ((T2CON & 0x80u) == 0u)
+                stepT2 = uCyc;
         }
-        if (stepT2 != 0) {
+        if (stepT2 != 0u) {
             uint32_t t2 = (uint32_t(TH2) << 8) | TL2;
             t2 += stepT2;
             if (t2 >= 0x10000u) {

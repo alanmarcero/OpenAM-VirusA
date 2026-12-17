@@ -274,7 +274,10 @@ private:
     void flushPendingToastLocked();
     void flushPendingEditLocked();
     void flushCommandsLocked();
+    void resetMultiPcStateLocked() noexcept;
+    void sendUiMultiProgramChangeLocked(int prog);
     void advanceModeSwitchLocked(int numSamples);
+    void advanceMultiPcRestoreLocked(int numSamples);
     void advanceEditSettleLocked(int numSamples);
     void advanceButtonDwellLocked(int numSamples);
     void advanceDemoSequenceLocked(int numSamples);
@@ -345,6 +348,7 @@ private:
     size_t midiOutBytesUsed_ = 0;
     juce::SmoothedValue<float> masterGainSmooth_{ 0.88f * 3.1622777f };
     bool lastTurboMidi_ = true;
+    bool midiOutWasEnabled_ = true;
 
     std::vector<float> monoScratchR_;
     std::vector<float> auxScratchL2_;
@@ -364,6 +368,10 @@ private:
     int pendingTargetBank_ = 0;
     int pendingTargetProg_ = 0;
     int pendingProgDelaySamples_ = 0;
+    enum class MultiPcState : uint8_t { Idle, PendingEnable, PendingRestore, SettlingRestore };
+    MultiPcState multiPcState_ = MultiPcState::Idle;
+    int multiPcRestoreSamples_ = 0;
+    int multiPcTargetProg_ = -1;
 
     // Button dwell and Demo Song CTRL+EDIT -> STORE state machine (audio thread under boardMutex_)
     std::array<int, 32> switchHoldSamples_{};

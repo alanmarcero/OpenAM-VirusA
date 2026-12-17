@@ -132,8 +132,10 @@ void VirusADeepDrawer::rebuildCells() {
     for (size_t i = 0; i < list.size(); ++i) {
         const int r = static_cast<int>(i) / cols;
         const int c = static_cast<int>(i) % cols;
+        const int rowCount = std::min(cols, static_cast<int>(list.size()) - r * cols);
+        const float rowOffsetX = 0.5f * static_cast<float>(cols - rowCount) * (cw + gap);
         cells_.push_back({
-            { gridX + static_cast<float>(c) * (cw + gap),
+            { gridX + rowOffsetX + static_cast<float>(c) * (cw + gap),
               gridY + static_cast<float>(r) * (ch + gap), cw, ch },
             list[i], -1, false
         });
@@ -153,7 +155,9 @@ juce::String VirusADeepDrawer::formatParamValue(const params::DeepParamDef& d, i
     if (std::strstr(d.id, "assign_dest") != nullptr && val == 0)
         return "Off";
     if (std::strcmp(d.id, "global_led_mode") == 0) {
-        static constexpr const char* kLed[3] = { "LFO", "Input", "Auto" };
+        static constexpr const char* kLed[10] = {
+            "Lfo", "ExtIn", "Auto", "Output1", "Output2", "Output3", "Aux1", "Aux2", "Steal", "---"
+        };
         if (lookupName(kLed, val, name))
             return name;
     }

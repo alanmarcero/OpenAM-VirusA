@@ -474,7 +474,7 @@ private:
     }
 
     inline void fastUpdateAddrReg(uint8_t regIdx, int32_t delta) {
-        if (m[regIdx] == 0xFFFFFFu) {
+        if ((m[regIdx] & 0xFFFFu) == 0xFFFFu) {
             r[regIdx] = (r[regIdx] + static_cast<uint32_t>(delta)) & kMask24;
             return;
         }

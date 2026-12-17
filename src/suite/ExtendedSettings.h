@@ -643,6 +643,8 @@ struct RtSettings
     float limiterCeilingDb = -0.3f;
     float masterVolumeDb = 0.0f;
     bool lockMasterSection = false;
+    bool midiOutEnabled = true;
+    bool nrpnEnabled = true;
 
     PostFxRack::Params postFx{};
 };
@@ -661,6 +663,7 @@ struct ExtendedSettings
     bool tooltipsEnabled = true;
     bool hoverBarEnabled = true;
     bool keyboardVisible = true;
+    bool reducedMotion = false;
     juce::String userLibraryDir;
     juce::String sclFilePath;
     juce::String kbmFilePath;
@@ -691,6 +694,8 @@ struct ExtendedSettings
         xml->setAttribute("limiterCeilingDb", static_cast<double>(rt.limiterCeilingDb));
         xml->setAttribute("masterVolumeDb", static_cast<double>(rt.masterVolumeDb));
         xml->setAttribute("lockMasterSection", rt.lockMasterSection);
+        xml->setAttribute("midiOutEnabled", rt.midiOutEnabled);
+        xml->setAttribute("nrpnEnabled", rt.nrpnEnabled);
 
         // MIDI & MPE
         xml->setAttribute("ignoreProgramChange", rt.ignoreProgramChange);
@@ -727,6 +732,7 @@ struct ExtendedSettings
         xml->setAttribute("tooltipsEnabled", tooltipsEnabled);
         xml->setAttribute("hoverBarEnabled", hoverBarEnabled);
         xml->setAttribute("keyboardVisible", keyboardVisible);
+        xml->setAttribute("reducedMotion", reducedMotion);
         xml->setAttribute("userLibraryDir", userLibraryDir);
 
         // Macros
@@ -772,6 +778,8 @@ struct ExtendedSettings
         rt.limiterCeilingDb = static_cast<float>(detail::clampFinite(xml->getDoubleAttribute("limiterCeilingDb", rt.limiterCeilingDb), -12.0, 0.0, -0.3));
         rt.masterVolumeDb = static_cast<float>(detail::clampFinite(xml->getDoubleAttribute("masterVolumeDb", rt.masterVolumeDb), -60.0, 12.0, 0.0));
         rt.lockMasterSection = xml->getBoolAttribute("lockMasterSection", rt.lockMasterSection);
+        rt.midiOutEnabled = xml->getBoolAttribute("midiOutEnabled", rt.midiOutEnabled);
+        rt.nrpnEnabled = xml->getBoolAttribute("nrpnEnabled", rt.nrpnEnabled);
 
         rt.ignoreProgramChange = xml->getBoolAttribute("ignoreProgramChange", rt.ignoreProgramChange);
         rt.midiChannelFilter = std::clamp(xml->getIntAttribute("midiChannelFilter", rt.midiChannelFilter), 0, 16);
@@ -805,6 +813,7 @@ struct ExtendedSettings
         tooltipsEnabled = xml->getBoolAttribute("tooltipsEnabled", tooltipsEnabled);
         hoverBarEnabled = xml->getBoolAttribute("hoverBarEnabled", hoverBarEnabled);
         keyboardVisible = xml->getBoolAttribute("keyboardVisible", keyboardVisible);
+        reducedMotion = xml->getBoolAttribute("reducedMotion", reducedMotion);
         userLibraryDir = xml->getStringAttribute("userLibraryDir", userLibraryDir);
 
         if (auto *macrosXml = xml->getChildByName("Macros")) {
