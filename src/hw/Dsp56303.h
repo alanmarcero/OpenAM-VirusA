@@ -6,6 +6,19 @@
 #include <cstdint>
 #include <vector>
 
+#if defined(__clang__) && defined(__x86_64__) && defined(__has_attribute)
+#if __has_attribute(preserve_most)
+#define VA_COLD_ABI __attribute__((noinline, cold, preserve_most))
+#endif
+#endif
+#ifndef VA_COLD_ABI
+#if defined(__GNUC__) || defined(__clang__)
+#define VA_COLD_ABI __attribute__((noinline, cold))
+#else
+#define VA_COLD_ABI
+#endif
+#endif
+
 namespace virusa {
 
 // Clean-room Motorola DSP56303 (66 MHz) 24-bit fixed-point DSP core.
@@ -432,14 +445,14 @@ private:
         return calcEa(eaMode, isImm, extW, usedExt, false);
     }
 
-    const DecodedOp& getDecoded(uint32_t addr);
-    void decodeWord(uint32_t op, DecodedOp& dec) const;
-    void execDecoded(const DecodedOp& dec);
+    VA_COLD_ABI const DecodedOp& getDecoded(uint32_t addr);
+    VA_COLD_ABI void decodeWord(uint32_t op, DecodedOp& dec) const;
+    VA_COLD_ABI void execDecoded(const DecodedOp& dec);
     void execAluFast(const DecodedOp& dec, int64_t& aOut, int64_t& bOut, bool& wA, bool& wB);
     void execInstruction(uint32_t op);
 
-    uint32_t readReg(uint8_t regIdx);
-    void writeReg(uint8_t regIdx, uint32_t val);
+    VA_COLD_ABI uint32_t readReg(uint8_t regIdx);
+    VA_COLD_ABI void writeReg(uint8_t regIdx, uint32_t val);
     uint32_t readAccLimited(int64_t acc);
     int64_t readAcc56(int idx) const { return (idx == 0) ? a : b; }
     void writeAcc56(int idx, int64_t v) { if (idx == 0) a = signExt56(v); if (idx != 0) b = signExt56(v); }
@@ -450,14 +463,22 @@ private:
     uint32_t calcEa(uint8_t eaMode, bool& isImm, uint32_t& extWord, bool& usedExt, bool fetchExt = true);
     void updateAddrReg(uint8_t regIdx, int32_t delta);
 
-    void pushStack(uint32_t hi, uint32_t lo);
-    void popStack(uint32_t& hi, uint32_t& lo);
+    inline void pushStack(uint32_t hi, uint32_t lo) {
+        stackH[sp & 15] = hi & kMask24;
+        stackL[sp & 15] = lo & kMask24;
+        sp = static_cast<uint8_t>((sp + 1) & 15);
+    }
+    inline void popStack(uint32_t& hi, uint32_t& lo) {
+        sp = static_cast<uint8_t>((sp - 1) & 15);
+        hi = stackH[sp & 15];
+        lo = stackL[sp & 15];
+    }
     void checkLoopEnd();
 
-    void execParallel(uint32_t op, uint8_t moveType);
-    void execParallelAlu(uint8_t aluByte, int64_t& aOut, int64_t& bOut,
-                         bool& writeA, bool& writeB, bool updateCcr = true);
-    void execNonParallel(uint32_t op);
+    VA_COLD_ABI void execParallel(uint32_t op, uint8_t moveType);
+    VA_COLD_ABI void execParallelAlu(uint8_t aluByte, int64_t& aOut, int64_t& bOut,
+                                     bool& writeA, bool& writeB, bool updateCcr = true);
+    VA_COLD_ABI void execNonParallel(uint32_t op);
 
     inline bool hasServiceableIrq(uint32_t curSr) const {
         if (inRep)
@@ -490,8 +511,8 @@ private:
     void dispatchInterruptVector(uint32_t vecOffset, uint32_t ipl);
     void resetPeripherals();
 
-    uint32_t readPeriph(uint32_t addr);
-    void writePeriph(uint32_t addr, uint32_t val);
+    VA_COLD_ABI uint32_t readPeriph(uint32_t addr);
+    VA_COLD_ABI void writePeriph(uint32_t addr, uint32_t val);
     void initDataRoms();
 };
 
