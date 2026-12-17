@@ -60,8 +60,11 @@ void configureOptimalLowLatencyDriver(juce::AudioDeviceManager &dm)
 
             dm.setCurrentAudioDeviceType(type->getTypeName(), true);
             auto setup = dm.getAudioDeviceSetup();
-            if (setup.outputDeviceName.isEmpty())
+            if (setup.outputDeviceName.isEmpty() || !outputs.contains(setup.outputDeviceName))
                 setup.outputDeviceName = outputs[0];
+            const auto inputs = type->getDeviceNames(true);
+            if (setup.inputDeviceName.isNotEmpty() && !inputs.contains(setup.inputDeviceName))
+                setup.inputDeviceName.clear();
 
             if (auto *cur = dm.getCurrentAudioDevice()) {
                 const auto sizes = cur->getAvailableBufferSizes();
@@ -96,7 +99,8 @@ void ensureActiveAudioDeviceWithRecovery(juce::AudioDeviceManager &dm, juce::Pro
         return;
     }
     // If saved audio device is missing/unplugged, recover automatically without dropping plugin state
-    if (dm.getCurrentAudioDevice() == nullptr)
+    auto *cur = dm.getCurrentAudioDevice();
+    if (cur == nullptr || !cur->isOpen())
         configureOptimalLowLatencyDriver(dm);
 }
 

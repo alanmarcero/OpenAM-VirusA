@@ -23,6 +23,7 @@ public:
     {
         std::function<void(const PatchRecord &)> onLoadPatch;
         std::function<void()> onAutoAudition;
+        std::function<void()> onStopAudition;
         std::function<void(const juce::String &name, const juce::String &category)> onSavePatch;
         std::function<void(const juce::String &name, const juce::String &category)> onSavePatchAs;
         std::function<void()> onRevertPatch;
@@ -49,11 +50,7 @@ public:
 
         addAndMakeVisible(closeBtn_);
         closeBtn_.setButtonText("Close");
-        closeBtn_.onClick = [this]() {
-            setVisible(false);
-            if (cb_.onClose)
-                cb_.onClose();
-        };
+        closeBtn_.onClick = [this]() { closeBrowser(); };
 
         // Search & Filter controls
         searchBox_.setTextToShowWhenEmpty("Search name, tag, author, notes...", juce::Colours::grey);
@@ -61,6 +58,7 @@ public:
             filter_.searchText = searchBox_.getText();
             refreshFilteredList();
         };
+        searchBox_.onEscapeKey = [this]() { closeBrowser(); };
         addAndMakeVisible(searchBox_);
 
         int cid = 1;
@@ -104,6 +102,10 @@ public:
 
         auditionBtn_.setButtonText("Auto-Audition");
         auditionBtn_.setClickingTogglesState(true);
+        auditionBtn_.onClick = [this]() {
+            if (!auditionBtn_.getToggleState() && auditionActive_)
+                stopAudition();
+        };
         addAndMakeVisible(auditionBtn_);
 
         // Left pane: Bank & Playlist list
@@ -181,6 +183,28 @@ public:
         reload();
     }
 
+    ~PatchBrowserComponent() override
+    {
+        if (auditionActive_)
+            stopAudition();
+        juce::PopupMenu::dismissAllActiveMenus();
+    }
+
+    void visibilityChanged() override
+    {
+        if (!isVisible() && auditionActive_)
+            stopAudition();
+    }
+
+    bool keyPressed(const juce::KeyPress &key) override
+    {
+        if (key == juce::KeyPress::escapeKey) {
+            closeBrowser();
+            return true;
+        }
+        return false;
+    }
+
     void setTheme(const ToolbarTheme &t)
     {
         theme_ = t;
@@ -201,6 +225,7 @@ public:
     }
 
     bool autoAuditionEnabled() const noexcept { return auditionBtn_.getToggleState(); }
+    juce::String selectedBankId() const { return filter_.bankId; }
 
     void paint(juce::Graphics &g) override
     {
@@ -366,7 +391,9 @@ private:
             });
         }
         for (const auto &c : manager_.cartridgeSlots()) {
-            const auto fileLabel = c.loadedPath.isEmpty() ? juce::String("(Empty)") : juce::File(c.loadedPath).getFileName();
+            const auto fileLabel = c.loadedPath.isEmpty()
+                                       ? juce::String("(Empty)")
+                                       : juce::File::createFileWithoutCheckingPath(c.loadedPath).getFileName();
             bankRows_.push_back({BankNavRow::Kind::Cartridge, "[SLOT] " + c.label + ": " + fileLabel, c.slotId, -1});
         }
         for (const auto &pl : manager_.playlists()) {
@@ -467,11 +494,15 @@ private:
             refreshFilteredList();
             return;
         }
+        if (auditionActive_)
+            stopAudition();
         if (cb_.onLoadPatch)
             cb_.onLoadPatch(selectedPatch_);
         manager_.recordRecent(selectedPatch_.uri);
-        if (auditionBtn_.getToggleState() && cb_.onAutoAudition)
+        if (auditionBtn_.getToggleState() && cb_.onAutoAudition) {
+            auditionActive_ = true;
             cb_.onAutoAudition();
+        }
     }
 
     void listBoxItemDoubleClicked(int row, const juce::MouseEvent &) override
@@ -482,9 +513,7 @@ private:
         if (cb_.onLoadPatch)
             cb_.onLoadPatch(selectedPatch_);
         manager_.recordRecent(selectedPatch_.uri);
-        setVisible(false);
-        if (cb_.onClose)
-            cb_.onClose();
+        closeBrowser();
     }
 
     void populateInspector(const PatchRecord &p)
@@ -563,6 +592,21 @@ private:
         }), true);
     }
 
+    void stopAudition()
+    {
+        auditionActive_ = false;
+        if (cb_.onStopAudition)
+            cb_.onStopAudition();
+    }
+
+    void closeBrowser()
+    {
+        stopAudition();
+        setVisible(false);
+        if (cb_.onClose)
+            cb_.onClose();
+    }
+
     PatchBankManager &manager_;
     Callbacks cb_;
     ToolbarTheme theme_;
@@ -572,6 +616,7 @@ private:
     PatchRecord selectedPatch_;
     juce::String currentUri_;
     bool currentDirty_ = false;
+    bool auditionActive_ = false;
 
     BankListModel bankModel_;
     juce::ListBox bankList_{"Banks"}, patchList_{"Patches"};

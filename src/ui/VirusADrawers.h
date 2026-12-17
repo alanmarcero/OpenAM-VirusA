@@ -20,6 +20,7 @@ public:
     void setActiveTab(int tabIdx);
     int activeTab() const noexcept { return activeTab_; }
     void refreshValues() { repaint(); }
+    static juce::String formatParamValue(const params::DeepParamDef& d, int val);
 
     void paint(juce::Graphics& g) override;
     void resized() override;
@@ -37,7 +38,7 @@ private:
     };
 
     void rebuildCells();
-    juce::String formatParamValue(const params::DeepParamDef& d, int val) const;
+    void endActiveDrag();
     int hitTestCell(juce::Point<float> pt) const noexcept;
     int hitTestTab(juce::Point<float> pt) const noexcept;
 
@@ -58,14 +59,13 @@ private:
 // LFO PWM duty bars, and snapshot-freezable waveform scope).
 class VirusASiliconDrawer final : public juce::Component {
 public:
-    VirusASiliconDrawer(OpenVirusAProcessor& proc, VirusALook& look);
+    explicit VirusASiliconDrawer(VirusALook& look);
 
-    void setSnapshot(const OpenVirusAProcessor::UiSnapshotPod& snap) { snap_ = snap; repaint(); }
+    void setSnapshot(const OpenVirusAProcessor::UiSnapshotPod& snap);
     void setSnapshotFrozen(bool frozen) noexcept { frozen_ = frozen; }
     void paint(juce::Graphics& g) override;
 
 private:
-    OpenVirusAProcessor& proc_;
     VirusALook& look_;
     OpenVirusAProcessor::UiSnapshotPod snap_{};
     bool frozen_ = false;

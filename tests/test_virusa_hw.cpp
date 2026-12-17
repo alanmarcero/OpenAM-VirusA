@@ -119,7 +119,7 @@ void testCpuDspPrimitives() {
         d.writeP(1, 0x000000u); // NOP (initializes compileHandler on first runInstructions)
         d.pc = 1;
         d.runInstructions(1);
-        d.a = -1LL << 48; // A2 = 0xFF
+        d.a = static_cast<int64_t>(0xFFFF000000000000ULL); // A2 = 0xFF
         d.x0 = 0;
         d.writeP(2, 0x200000u | (0x0Au << 13) | (0x04u << 8)); // MOVE A2, X0
         d.pc = 2;
@@ -132,7 +132,7 @@ void testCpuDspPrimitives() {
               "DSP56303 REG_A2 sign-extends 8-bit extension to 24 bits in step() and runInstructions()");
 
         // L:$10 -> A10 (0x409000) preserves A2 = 0xFF instead of sign-extending A1
-        d.a = -1LL << 48;
+        d.a = static_cast<int64_t>(0xFFFF000000000000ULL);
         d.writeX(0x10, 0x123456u);
         d.writeY(0x10, 0x789ABCu);
         d.writeP(4, 0x409000u);
@@ -198,7 +198,7 @@ void testCpuDspPrimitives() {
         // EXTRACT sign-extends beyond bit 55 when offset + width > 56
         d.writeP(0x134, 0x0C1801u); // EXTRACT #CO, A, B
         d.writeP(0x135, (42u << 12) | 52u);
-        d.a = (static_cast<int64_t>(0xFFD3462A3BFAC261ULL) << 8) >> 8;
+        d.a = static_cast<int64_t>(0xFFD3462A3BFAC261ULL << 8) >> 8;
         d.b = 0; d.sr = 0x0300u; d.pc = 0x134; d.step();
         check(d.b == -3LL, "DSP56303 EXTRACT sign-extends across bit 55 when offset+width > 56");
 
@@ -271,6 +271,68 @@ void testCpuDspPrimitives() {
         sc.PSW = 0x00; sc.step(); const bool pc4 = (sc.PC == 8);
         check(pc1 && pc2 && pc3 && pc4, "Sab80c535 ORL/ANL C, bit always consumes operand byte");
 
+        // Regression: DSP56303 64-bit timerHalfTick wraps across 2^32 without losing/exploding ticks
+        {
+            virusa::Dsp56303 td;
+            td.hi08.booting = false;
+            td.timers[0].tcsr = 0x000001u;
+            td.timers[0].tcr = 10u;
+            td.timers[0].tcpr = 1000u;
+            td.timerHalfTick = 0xFFFFFFFEULL;
+            for (uint32_t a = 0x150u; a < 0x158u; ++a) td.writeP(a, 0x000000u);
+            td.pc = 0x150u;
+            td.runInstructions(4);
+            const bool wrapEven = (td.timerHalfTick == 0x100000002ULL && td.timers[0].tcr == 12u);
+            td.timerHalfTick = 0xFFFFFFFFULL;
+            td.pc = 0x150u;
+            td.runInstructions(1);
+            const bool wrapOdd = (td.timerHalfTick == 0x100000000ULL && td.timers[0].tcr == 13u);
+            check(wrapEven && wrapOdd, "DSP56303 timerHalfTick crosses 2^32 cleanly without wrap");
+        }
+
+        // Regression: DSP56303 modStep preserves Rn on indexed MOVE X:(R0+1), X0 for M=0 and M=0x800003
+        {
+            virusa::Dsp56303 md;
+            md.hi08.booting = false;
+            md.writeP(0x160u, 0x0200D4u); // MOVE X:(R0+1), X0
+            md.writeP(0x161u, 0x000000u);
+            md.writeX(0x0011u, 0x13579Bu);
+            md.r[0] = 0x000011u;
+            md.m[0] = 0x000000u; // reverse-carry: 0x0011 + 1 -> 0x0010
+            md.writeX(0x0010u, 0x2468ACu);
+            md.x0 = 0;
+            md.pc = 0x160u;
+            md.runInstructions(1);
+            const bool revOk = (md.x0 == 0x2468ACu && md.r[0] == 0x000011u);
+
+            md.r[0] = 0x000013u;
+            md.m[0] = 0x800003u; // multi wrap-around mod 4: (0x13 + 1) -> 0x10
+            md.x0 = 0;
+            md.pc = 0x160u;
+            md.runInstructions(1);
+            const bool wrapOk = (md.x0 == 0x2468ACu && md.r[0] == 0x000013u);
+            check(revOk && wrapOk, "DSP56303 modStep preserves Rn for reverse-carry and multi-wrap indexed MOVE");
+        }
+
+        // Regression: dispatchInterruptVector runs w1 when w0 is a non-taken 1-word JScc
+        {
+            virusa::Dsp56303 id;
+            id.hi08.booting = false;
+            id.writeP(0x0060u, 0x0F8050u); // JSCS $50 (not taken when C=0)
+            id.writeP(0x0061u, 0x242A00u); // MOVE #$2A, X0 (fast interrupt second word)
+            id.writeP(0x0170u, 0x000000u); // main NOP
+            id.pc = 0x0170u;
+            id.sr = 0x000000u; // IPL mask 0, C=0
+            id.iprp = 0x000001u; // HI08 prio 1
+            id.hi08.hcr = 0x04u; // HCIE
+            id.hi08.cvr = 0x80u | 0x30u; // vector 0x60
+            id.hi08.hcPending = true;
+            id.x0 = 0;
+            id.runInstructions(1);
+            check(id.x0 == 0x2A0000u && id.sp == 0 && id.pc == 0x0171u,
+                  "DSP56303 dispatchInterruptVector executes w1 after non-taken 1-word JScc");
+        }
+
         // Unloaded-ROM renderHostBlock zero-fills outputs and tolerates null/non-positive
         virusa::VirusABoard empty;
         float z[4] = { 1.0f, -2.0f, 3.0f, -4.0f };
@@ -306,6 +368,9 @@ void testRealRomHardware(const std::string& romPath, bool runAll512) {
           "SRAM Bank B initialized with 'Low       ' (no bank aliasing)");
     check(std::memcmp(board.nvram.data() + 0x08000 + 4, "Sequenzer ", 10) == 0,
           "SRAM Multi initialized with 'Sequenzer '");
+
+    virusa::VirusABoard bootedClean;
+    bootedClean.copyStateFrom(board);
 
     // Audio playback and continuous 10-bit DSP PWM breathing on LFO 1 Rate LED (TCPR1)
     board.setHostSampleRate(48000.0);
@@ -411,10 +476,151 @@ void testRealRomHardware(const std::string& romPath, bool runAll512) {
         std::memcpy(patch + 240, "TurboTest ", 10);
         const auto syx = virusa::params::makeSingleDumpSysex(0x00, 0x40, patch);
         tb.pushMidiMessage(syx.data(), syx.size());
-        tb.runMs(80);
-        const bool syxOk = std::string(tb.captureTelemetry().lcdLine0).find("TurboTest") != std::string::npos;
+        tb.runMs(120);
+        const bool ramOk = std::memcmp(tb.sysRam.data() + 240, "TurboTest", 9) == 0;
+        const bool syxOk = ramOk && std::string(tb.captureTelemetry().lcdLine0).find("TurboTest") != std::string::npos;
         check(tPk > 0.02f && loadedStart && syxOk,
               "turboMidi=true receives Note-On, Program Change A127, and 267-byte Single Dump SysEx");
+
+        // Regression: boot() recognizes lowercase edited patch bank indicator (e.g. '  a127TurboTest ')
+        const std::string editedLcd = tb.captureTelemetry().lcdLine0;
+        const uint32_t framesBefore = tb.dsp.essi0FrameCount;
+        const bool bootedLower = tb.boot(250);
+        const uint32_t framesUsed = tb.dsp.essi0FrameCount - framesBefore;
+        check(editedLcd.size() >= 4 && editedLcd[2] == 'a' && bootedLower && framesUsed < 6000u,
+              "VirusABoard::boot() recognizes lowercase edited patch bank tag without timing out");
+    }
+
+    // Regression: dry Osc 1 stereo L/R polarity, 0-sample skew, and EXT IN L->L / R->R separation
+    {
+        virusa::VirusABoard sb;
+        sb.copyStateFrom(bootedClean);
+        sb.setHostSampleRate(virusa::VirusABoard::kNativeSampleRate);
+        sb.setTurboMidi(true);
+        auto sendP = [&](virusa::params::SysExPage pg, uint8_t part, uint8_t idx, uint8_t val) {
+            const auto s = virusa::params::makeParamSysex(pg, part, idx, val);
+            sb.pushMidiMessage(s.data(), s.size());
+        };
+        const uint8_t pc127s[5] = { 0xB0, 0x20, 0x00, 0xC0, 127 };
+        sb.pushMidiMessage(pc127s, 5);
+        sb.runMs(180);
+        sendP(virusa::params::SysExPage::PageA, 0x40, 33, 0);   // Osc Bal = Osc 1 only
+        sendP(virusa::params::SysExPage::PageA, 0x40, 105, 0);  // Chorus Mix = 0
+        sendP(virusa::params::SysExPage::PageA, 0x40, 113, 0);  // Delay Mix = 0
+        sendP(virusa::params::SysExPage::PageA, 0x40, 10, 64);  // Pan = center
+        sendP(virusa::params::SysExPage::PageA, 0x40, 40, 127); // Cutoff open
+        sb.runMs(100);
+        const uint8_t on[3] = { 0x90, 69, 100 };
+        sb.pushMidiMessage(on, 3);
+        const int nFrames = 4096;
+        std::vector<float> l(static_cast<size_t>(nFrames)), r(static_cast<size_t>(nFrames));
+        sb.renderHostBlock(l.data(), r.data(), nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nFrames);
+        int firstL = -1, firstR = -1;
+        float maxDiff = 0.0f, maxSum = 0.0f, maxLag1 = 0.0f;
+        for (int i = 0; i < nFrames; ++i) {
+            const size_t k = static_cast<size_t>(i);
+            if (firstL < 0 && std::abs(l[k]) > 1e-4f) firstL = i;
+            if (firstR < 0 && std::abs(r[k]) > 1e-4f) firstR = i;
+            maxDiff = std::max(maxDiff, std::abs(l[k] - r[k]));
+            maxSum = std::max(maxSum, std::abs(l[k] + r[k]));
+            if (i + 1 < nFrames)
+                maxLag1 = std::max(maxLag1, std::abs(l[k + 1u] - r[k]));
+        }
+        // OS 2.80's own 24-bit DSP path introduces at most +/-1 LSB (1/8388608) between L and R at pan=64.
+        constexpr float kOneLsb = 1.0f / 8388608.0f + 1e-9f;
+        check(firstL >= 0 && firstL == firstR && maxDiff <= kOneLsb && maxSum > 0.05f && maxLag1 > 0.01f,
+              "Dry Osc 1 has matched L/R polarity, 0-sample skew, and <=1 LSB (24-bit) L/R delta");
+
+        // EXT IN L->L / R->R stereo separation (Static mode, In L+R)
+        auto measureExtIn = [&](bool driveLeft, float& pkL, float& pkR) {
+            virusa::VirusABoard eb;
+            eb.copyStateFrom(bootedClean);
+            eb.setHostSampleRate(virusa::VirusABoard::kNativeSampleRate);
+            eb.setTurboMidi(true);
+            eb.pushMidiMessage(pc127s, 5);
+            eb.runMs(180);
+            auto sp = [&](uint8_t idx, uint8_t val) {
+                const auto s = virusa::params::makeParamSysex(virusa::params::SysExPage::PageA, 0x40, idx, val);
+                eb.pushMidiMessage(s.data(), s.size());
+            };
+            sp(101, 2); sp(102, 1); sp(40, 127); sp(41, 127); sp(48, 64); sp(105, 0); sp(113, 0);
+            eb.runMs(100);
+            std::vector<float> inL(2048, 0.0f), inR(2048, 0.0f), oL(2048, 0.0f), oR(2048, 0.0f);
+            for (int i = 0; i < 2048; ++i) {
+                const float s = 0.5f * std::sin(2.0f * 3.14159265f * 1000.0f * float(i) / float(virusa::VirusABoard::kNativeSampleRate));
+                if (driveLeft) inL[static_cast<size_t>(i)] = s;
+                if (!driveLeft) inR[static_cast<size_t>(i)] = s;
+            }
+            eb.renderHostBlock(oL.data(), oR.data(), nullptr, nullptr, nullptr, nullptr, inL.data(), inR.data(), 2048);
+            pkL = 0.0f; pkR = 0.0f;
+            for (size_t i = 512; i < 2048; ++i) {
+                pkL = std::max(pkL, std::abs(oL[i]));
+                pkR = std::max(pkR, std::abs(oR[i]));
+            }
+        };
+        float ll = 0.0f, lr = 0.0f, rl = 0.0f, rr = 0.0f;
+        measureExtIn(true, ll, lr);
+        measureExtIn(false, rl, rr);
+        check(ll > 0.05f && lr < 1e-4f && rr > 0.05f && rl < 1e-4f,
+              "EXT IN Static In L+R preserves strict L->L and R->R channel separation");
+    }
+
+    // Regression: MCU clock drift over 1.0 s native (46,875 frames = 1,000,000 machine cycles)
+    {
+        virusa::VirusABoard cb;
+        cb.copyStateFrom(bootedClean);
+        cb.setHostSampleRate(virusa::VirusABoard::kNativeSampleRate);
+        const uint64_t c0 = cb.mcu.totalCycles;
+        const int oneSec = 46875;
+        std::vector<float> l(static_cast<size_t>(oneSec)), r(static_cast<size_t>(oneSec));
+        cb.renderHostBlock(l.data(), r.data(), nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, oneSec);
+        const uint64_t dc = cb.mcu.totalCycles - c0;
+        const double driftPct = 100.0 * (double(dc) - 1000000.0) / 1000000.0;
+        std::cout << "[INFO] MCU clock 1s native cycles=" << dc << " (drift=" << driftPct << "%)\n";
+        check(std::abs(driftPct) < 0.001, "MCU clock drift is < 0.001% (exact 12 MHz / 12 vs 46,875 Hz)");
+    }
+
+    // Regression: Multi mode sysRam[0x7F02] & PageC #41 OUT 2 / OUT 3 routing
+    {
+        auto peakOf = [](const std::vector<float>& v) {
+            float m = 0.0f; for (float x : v) m = std::max(m, std::abs(x)); return m;
+        };
+        auto routeAndMeasure = [&](uint8_t outSel, float& p1, float& p2, float& p3, uint8_t& ramOut) {
+            virusa::VirusABoard mb;
+            mb.copyStateFrom(bootedClean);
+            mb.runMs(150);
+            mb.setHostSampleRate(virusa::VirusABoard::kNativeSampleRate);
+            mb.setTurboMidi(true);
+            const auto toMulti = virusa::params::makeParamSysex(virusa::params::SysExPage::PageC, 0x00, 0x7A, 0x02);
+            mb.pushMidiMessage(toMulti.data(), toMulti.size());
+            mb.runMs(450);
+            if (mb.sysRam[0x7F02u] != 2u ||
+                std::string(mb.captureTelemetry().lcdLine0).find("Sequenzer") == std::string::npos) {
+                ramOut = 0xFFu;
+                return;
+            }
+            const auto syx = virusa::params::makeParamSysex(virusa::params::SysExPage::PageC, 0x00, 41, outSel);
+            mb.pushMidiMessage(syx.data(), syx.size());
+            mb.runMs(120);
+            ramOut = mb.sysRam[0x12B0u];
+            const uint8_t on[3] = { 0x90, 60, 110 };
+            mb.pushMidiMessage(on, 3);
+            std::vector<float> o1L(12000), o1R(12000), o2L(12000), o2R(12000), o3L(12000), o3R(12000);
+            mb.renderHostBlock(o1L.data(), o1R.data(), o2L.data(), o2R.data(), o3L.data(), o3R.data(), nullptr, nullptr, 12000);
+            p1 = std::max(peakOf(o1L), peakOf(o1R));
+            p2 = std::max(peakOf(o2L), peakOf(o2R));
+            p3 = std::max(peakOf(o3L), peakOf(o3R));
+        };
+        float o2p1 = 0, o2p2 = 0, o2p3 = 0, o3p1 = 0, o3p2 = 0, o3p3 = 0;
+        uint8_t r2 = 0, r3 = 0;
+        routeAndMeasure(4u, o2p1, o2p2, o2p3, r2); // Out2 L+R
+        const bool out2Ok = (r2 == 4u && o2p2 > 0.05f && o2p1 < 1e-4f && o2p3 < 1e-4f);
+        routeAndMeasure(7u, o3p1, o3p2, o3p3, r3); // Out3 L+R
+        const bool out3Ok = (r3 == 7u && o3p3 > 0.05f && o3p1 < 1e-4f && o3p2 < 1e-4f);
+        std::cout << "[INFO] Multi OUT2 (r=" << int(r2) << "): O1=" << o2p1 << " O2=" << o2p2 << " O3=" << o2p3
+                  << " | OUT3 (r=" << int(r3) << "): O1=" << o3p1 << " O2=" << o3p2 << " O3=" << o3p3 << "\n";
+        check(out2Ok && out3Ok,
+              "Multi mode (sysRam[0x7F02]=2) routes Part 1 cleanly to OUT 2 and OUT 3 via PageC #41");
     }
 
     // Optional full 512-preset sweep (Banks A..D) checking finite bounded audio on every Single preset

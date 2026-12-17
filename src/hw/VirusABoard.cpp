@@ -3,8 +3,10 @@
 #include "hw/VirusABoard.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstring>
+#include <mutex>
 
 namespace virusa {
 
@@ -19,9 +21,40 @@ inline float catmullRom(float y0, float y1, float y2, float y3, float t) {
                    (-y0 + 3.0f * y1 - 3.0f * y2 + y3) * t3);
 }
 
-inline int32_t floatToInt24(float s) {
+inline int32_t floatToInt24(float s) noexcept {
+    if (!std::isfinite(s))
+        return 0;
     const float clamped = std::clamp(s, -1.0f, 0.99999988f);
     return static_cast<int32_t>(clamped * 8388607.0f);
+}
+
+inline void copyLcdLine(const VirusABoard::LcdState& state, int row, char out[17]) noexcept {
+    const size_t base = (row == 0) ? 0x00u : 0x40u;
+    for (size_t i = 0; i < 16; ++i) {
+        const uint8_t ch = state.ddram[base + i];
+        out[i] = (ch >= 0x20u && ch <= 0x7Eu) ? static_cast<char>(ch) : ' ';
+    }
+    out[16] = '\0';
+}
+
+inline bool isBankChar(char c) noexcept {
+    return (c >= 'A' && c <= 'D') || (c >= 'a' && c <= 'd') || c == 'M' || c == 'm';
+}
+
+inline bool isAsciiDigit(char c) noexcept {
+    return c >= '0' && c <= '9';
+}
+
+struct BundledTemplateStore {
+    std::mutex mutex;
+    std::atomic<bool> ready{ false };
+    VirusARomImage registeredRom;
+    VirusABoard booted;
+};
+
+BundledTemplateStore& templateStore() {
+    static BundledTemplateStore store;
+    return store;
 }
 
 inline float flushDenormal(float x) noexcept {
@@ -31,13 +64,9 @@ inline float flushDenormal(float x) noexcept {
 } // namespace
 
 std::string VirusABoard::LcdState::line(int row) const {
-    const size_t base = (row == 0) ? 0x00u : 0x40u;
-    std::string out(16, ' ');
-    for (size_t i = 0; i < 16; ++i) {
-        const uint8_t ch = ddram[base + i];
-        out[i] = (ch >= 0x20 && ch <= 0x7E) ? static_cast<char>(ch) : ' ';
-    }
-    return out;
+    char buf[17]{};
+    copyLcdLine(*this, row, buf);
+    return std::string(buf, 16);
 }
 
 VirusABoard::VirusABoard()
@@ -265,6 +294,8 @@ void VirusABoard::reset(bool preserveNvram) {
     ledLatchFresh_ = false;
     resamplePhase_ = 0.0;
     mcuFracRem_ = 0;
+    mcuOvershoot_ = 0;
+    hi08Touched_ = false;
     std::memset(hist_, 0, sizeof(hist_));
     std::memset(reconState_, 0, sizeof(reconState_));
     booted_ = false;
@@ -328,10 +359,7 @@ void VirusABoard::pushMidiByte(uint8_t byte) {
 }
 
 void VirusABoard::pushMidiMessage(const uint8_t* bytes, size_t len) {
-    if (!bytes)
-        return;
-    for (size_t i = 0; i < len; ++i)
-        (void)mcu.queueUartRx(bytes[i]);
+    (void)mcu.queueUartRxMessage(bytes, len);
 }
 
 void VirusABoard::stepOneNativeFrame(int32_t extInL, int32_t extInR, float out6[6]) {
@@ -345,7 +373,7 @@ void VirusABoard::stepOneNativeFrame(int32_t extInL, int32_t extInR, float out6[
 
     auto runInterleavedHalf = [&](uint32_t mcuBudget, bool isLeft, int32_t extSample) {
         dsp.clockEssi0Slot(isLeft, extSample);
-        uint32_t mcuDone = 0;
+        uint32_t mcuDone = mcuOvershoot_;
         int dspDone = 0;
         constexpr int kDspPerHalf = 704;
         while (mcuDone < mcuBudget) {
@@ -358,10 +386,12 @@ void VirusABoard::stepOneNativeFrame(int32_t extInL, int32_t extInR, float out6[
                 mcu.setInt0Level(dsp.hostHreqActive());
             }
         }
+        mcuOvershoot_ = mcuDone - mcuBudget;
         if (!dsp.hi08.booting && dspDone < kDspPerHalf) {
             dsp.runInstructions(kDspPerHalf - dspDone);
             mcu.setInt0Level(dsp.hostHreqActive());
         }
+        dsp.captureEssi0Tx(isLeft);
     };
 
     runInterleavedHalf(halfMcu, true, extInL);
@@ -387,17 +417,14 @@ bool VirusABoard::boot(int maxMs) {
         for (int f = 0; f < framesPerMs; ++f)
             stepOneNativeFrame(0, 0, scratch);
 
-        const std::string l0 = lcd.line(0);
-        const std::string l1 = lcd.line(1);
-        const bool hasPatchTitle = (l0.find("Overture") != std::string::npos) ||
-                                   (l1.find("Overture") != std::string::npos) ||
-                                   (l0.size() >= 6 &&
-                                    (l0[2] == 'A' || l0[2] == 'B' || l0[2] == 'C' || l0[2] == 'D') &&
-                                    l0[3] >= '0' && l0[3] <= '9') ||
-                                   (l0.size() >= 4 &&
-                                    (l0[0] == 'A' || l0[0] == 'B' || l0[0] == 'C' || l0[0] == 'D' || l0[0] == 'M') &&
-                                    l0[1] >= '0' && l0[1] <= '9' &&
-                                    l0[2] >= '0' && l0[2] <= '9');
+        char l0[17]{};
+        char l1[17]{};
+        copyLcdLine(lcd, 0, l0);
+        copyLcdLine(lcd, 1, l1);
+        const bool hasPatchTitle = (std::strstr(l0, "Overture") != nullptr) ||
+                                   (std::strstr(l1, "Overture") != nullptr) ||
+                                   (isBankChar(l0[2]) && isAsciiDigit(l0[3])) ||
+                                   (isBankChar(l0[0]) && isAsciiDigit(l0[1]) && isAsciiDigit(l0[2]));
         if (!dsp.hi08.booting && dsp.essi0.txWriteCount > 64 && hasPatchTitle) {
             // Settle 80 ms so initial LCD/LED matrix and DSP voices stabilize cleanly.
             runMs(80);
@@ -407,6 +434,65 @@ bool VirusABoard::boot(int maxMs) {
     }
     booted_ = (!dsp.hi08.booting && dsp.essi0.txWriteCount > 0);
     return booted_;
+}
+
+void VirusABoard::copyStateFrom(const VirusABoard& src) {
+    if (&src == this)
+        return;
+    rom = src.rom;
+    mcu = src.mcu;
+    dsp = src.dsp;
+    lcd = src.lcd;
+    sysRam = src.sysRam;
+    nvram = src.nvram;
+    setHostSampleRate(src.hostSampleRate_);
+    resamplePhase_ = src.resamplePhase_;
+    mcuFracRem_ = src.mcuFracRem_;
+    mcuOvershoot_ = src.mcuOvershoot_;
+    std::memcpy(hist_, src.hist_, sizeof(hist_));
+    std::memcpy(reconState_, src.reconState_, sizeof(reconState_));
+    booted_ = src.booted_;
+    pots_ = src.pots_;
+    switchRows_ = src.switchRows_;
+    ledCols_ = src.ledCols_;
+    prevP5_ = src.prevP5_;
+    ledLatch_ = src.ledLatch_;
+    ledLatchFresh_ = src.ledLatchFresh_;
+    hi08Touched_ = false;
+    wireCallbacks();
+}
+
+void VirusABoard::registerBundledRom(const VirusARomImage& image) {
+    if (!image.valid || image.flash.size() != VirusARomImage::kFlashSize)
+        return;
+    auto& store = templateStore();
+    std::lock_guard<std::mutex> lk(store.mutex);
+    if (!store.ready.load(std::memory_order_relaxed) && !store.registeredRom.valid)
+        store.registeredRom = image;
+}
+
+const VirusABoard& VirusABoard::bundledBootedTemplate() {
+    auto& store = templateStore();
+    if (store.ready.load(std::memory_order_acquire))
+        return store.booted;
+    std::lock_guard<std::mutex> lk(store.mutex);
+    if (store.ready.load(std::memory_order_relaxed))
+        return store.booted;
+    VirusARomImage img;
+    if (store.registeredRom.valid)
+        img = store.registeredRom;
+    if (!img.valid) {
+        const std::string path = VirusARomLoader::findDefaultRomPath();
+        if (!path.empty())
+            (void)VirusARomLoader::loadFromFile(path, img);
+    }
+    if (!img.valid || !store.booted.loadRom(img) || !store.booted.boot(12000)) {
+        static const VirusABoard kEmpty;
+        return kEmpty;
+    }
+    store.registeredRom = VirusARomImage{};
+    store.ready.store(true, std::memory_order_release);
+    return store.booted;
 }
 
 void VirusABoard::runMs(int ms) {
@@ -522,12 +608,8 @@ bool VirusABoard::restoreNvramState(const uint8_t* data, size_t size) {
 
 VirusABoard::Telemetry VirusABoard::captureTelemetry() const {
     Telemetry t;
-    const std::string l0 = lcd.line(0);
-    const std::string l1 = lcd.line(1);
-    std::memcpy(t.lcdLine0, l0.c_str(), 16);
-    std::memcpy(t.lcdLine1, l1.c_str(), 16);
-    t.lcdLine0[16] = '\0';
-    t.lcdLine1[16] = '\0';
+    copyLcdLine(lcd, 0, t.lcdLine0);
+    copyLcdLine(lcd, 1, t.lcdLine1);
 
     uint64_t bits = 0;
     for (int col = 0; col < 7; ++col) {

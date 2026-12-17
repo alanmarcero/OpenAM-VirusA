@@ -77,10 +77,11 @@ function(openam_ensure_clap_available)
         add_subdirectory("${_clap_src}" "${CMAKE_BINARY_DIR}/clap-juce-extensions" EXCLUDE_FROM_ALL)
     else()
         include(FetchContent)
+        # Omit GIT_SHALLOW (FetchContent forbids shallow clones of raw commit SHAs) and
+        # leave GIT_SUBMODULES default so clap-libs/clap and clap-libs/clap-helpers initialize.
         FetchContent_Declare(clap_juce_extensions
             GIT_REPOSITORY https://github.com/free-audio/clap-juce-extensions.git
-            GIT_TAG main
-            GIT_SHALLOW TRUE)
+            GIT_TAG cacbc07d54a86f35c2c4430ab37cdb57b6b746da)
         FetchContent_MakeAvailable(clap_juce_extensions)
     endif()
 endfunction()

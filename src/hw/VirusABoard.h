@@ -66,6 +66,12 @@ public:
     bool loadRom(const VirusARomImage& image);
     void reset(bool preserveNvram = true);
     bool boot(int maxMs = 8000);
+    // Copy complete booted silicon state from another instance and re-wire bus callbacks.
+    void copyStateFrom(const VirusABoard& src);
+    // Register the bundled OS 2.80 ROM image (used by bundledBootedTemplate before first boot).
+    static void registerBundledRom(const VirusARomImage& image);
+    // Lazy once-per-process cold-booted board on the bundled OS 2.80 ROM for fast plugin instantiation.
+    static const VirusABoard& bundledBootedTemplate();
 
     void setHostSampleRate(double sampleRate);
     double getHostSampleRate() const { return hostSampleRate_; }
@@ -118,6 +124,7 @@ private:
     double resampleStep_ = kNativeSampleRate / 48000.0;
     double resamplePhase_ = 0.0;
     uint32_t mcuFracRem_ = 0;
+    uint32_t mcuOvershoot_ = 0;
 
     // 4-point history per channel for zero-alloc Catmull-Rom cubic resampling
     // plus 4-pole cascaded Butterworth anti-aliasing filter when downsampling.

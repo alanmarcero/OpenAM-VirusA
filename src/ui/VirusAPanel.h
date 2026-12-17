@@ -15,6 +15,10 @@ inline bool isParamMenuTrigger(const juce::MouseEvent& e) noexcept {
     return e.mods.isPopupMenu() || e.mods.isAltDown();
 }
 
+inline bool isTextEditorFocused() noexcept {
+    return dynamic_cast<juce::TextEditor*>(juce::Component::getCurrentlyFocusedComponent()) != nullptr;
+}
+
 struct QwertyKeyBinding {
     int keyCode;
     int midiNote;
@@ -39,7 +43,8 @@ void showParamContextMenu(OpenVirusAProcessor& proc, VirusALook& look,
                           juce::Component& anchor, juce::Rectangle<int> screenArea,
                           const juce::String& paramId);
 
-class VirusAPanel final : public juce::Component {
+class VirusAPanel final : public juce::Component,
+                          public juce::TooltipClient {
 public:
     VirusAPanel(OpenVirusAProcessor& proc, VirusALook& look);
     ~VirusAPanel() override;
@@ -78,6 +83,7 @@ public:
     bool keyPressed(const juce::KeyPress& key) override;
     bool keyStateChanged(bool isKeyDown) override;
     void focusLost(FocusChangeType cause) override;
+    juce::String getTooltip() override;
 
 private:
     struct KnobLayout {
@@ -139,6 +145,7 @@ private:
     float knobNormalized(size_t idx) const noexcept;
     void setKnobNormalized(size_t idx, float norm01);
     int velocityForKeyY(float logicalY) const noexcept;
+    bool hasActiveKeyboardFocus() const;
 
     OpenVirusAProcessor& proc_;
     VirusALook& look_;

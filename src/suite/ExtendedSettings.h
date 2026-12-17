@@ -15,6 +15,9 @@
 #include <vector>
 
 #if defined(_WIN32)
+ #ifndef NOMINMAX
+  #define NOMINMAX
+ #endif
  #ifndef WIN32_LEAN_AND_MEAN
   #define WIN32_LEAN_AND_MEAN
  #endif
@@ -25,6 +28,17 @@
 
 namespace suite
 {
+
+namespace detail
+{
+
+template <typename T>
+inline T clampFinite(T v, T lo, T hi, T fallback) noexcept
+{
+    return std::isfinite(v) ? std::clamp(v, lo, hi) : fallback;
+}
+
+} // namespace detail
 
 // Pure C++17 CRC32 (ISO 3309 / IEEE 802.3) for ROM & patch checksums.
 inline uint32_t crc32(const uint8_t *data, size_t len) noexcept
@@ -248,7 +262,11 @@ public:
             return false;
         }
         client_ = registerFn_();
-        return client_ != nullptr;
+        if (client_ == nullptr) {
+            disconnect();
+            return false;
+        }
+        return true;
     }
 
     void disconnect() noexcept
@@ -320,8 +338,8 @@ public:
 
     void resetTo12Tet(double a4Hz = 440.0, double fineCents = 0.0) noexcept
     {
-        a4Hz_ = std::clamp(a4Hz, 415.0, 466.0);
-        fineCents_ = std::clamp(fineCents, -100.0, 100.0);
+        a4Hz_ = detail::clampFinite(a4Hz, 415.0, 466.0, 440.0);
+        fineCents_ = detail::clampFinite(fineCents, -100.0, 100.0, 0.0);
         customLoaded_ = false;
         scaleName_ = "12-TET";
         const double refA4 = a4Hz_ * std::pow(2.0, fineCents_ / 1200.0);
@@ -359,18 +377,21 @@ public:
             const auto tokEnd = trimmed.find_first_of(" \t\r\n");
             const std::string tok = trimmed.substr(0, tokEnd);
             if (tok.find('.') != std::string::npos) {
-                cents.push_back(std::atof(tok.c_str()));
+                const double c = std::atof(tok.c_str());
+                if (!std::isfinite(c))
+                    return false;
+                cents.push_back(c);
             } else {
                 const auto slash = tok.find('/');
                 if (slash != std::string::npos) {
                     const double num = std::atof(tok.substr(0, slash).c_str());
                     const double den = std::atof(tok.substr(slash + 1).c_str());
-                    if (num <= 0.0 || den <= 0.0)
+                    if (!std::isfinite(num) || !std::isfinite(den) || num <= 0.0 || den <= 0.0)
                         return false;
                     cents.push_back(1200.0 * std::log2(num / den));
                 } else {
                     const double val = std::atof(tok.c_str());
-                    if (val <= 0.0)
+                    if (!std::isfinite(val) || val <= 0.0)
                         return false;
                     cents.push_back(1200.0 * std::log2(val));
                 }
@@ -399,13 +420,13 @@ public:
                 klines.push_back(line.substr(first));
             }
             if (klines.size() >= 7) {
-                kbmSize = std::atoi(klines[0].c_str());
+                kbmSize = std::clamp(std::atoi(klines[0].c_str()), 0, 128);
                 middleNote = std::clamp(std::atoi(klines[3].c_str()), 0, 127);
                 refNote = std::clamp(std::atoi(klines[4].c_str()), 0, 127);
                 const double parsedHz = std::atof(klines[5].c_str());
-                if (parsedHz >= 20.0 && parsedHz <= 20000.0)
+                if (std::isfinite(parsedHz) && parsedHz >= 20.0 && parsedHz <= 20000.0)
                     refHz = parsedHz;
-                formalOctave = std::max(1, std::atoi(klines[6].c_str()));
+                formalOctave = std::clamp(std::atoi(klines[6].c_str()), 1, 128);
                 for (size_t i = 7; i < klines.size() && static_cast<int>(kbmMap.size()) < kbmSize; ++i) {
                     if (klines[i][0] == 'x' || klines[i][0] == 'X')
                         kbmMap.push_back(-1);
@@ -439,7 +460,8 @@ public:
         const double fineMul = std::pow(2.0, fineCents_ / 1200.0);
         for (int n = 0; n < 128; ++n) {
             const double delta = noteToCents(n) - refCents;
-            hz_[static_cast<size_t>(n)] = refHz * fineMul * std::pow(2.0, delta / 1200.0);
+            const double freq = refHz * fineMul * std::pow(2.0, delta / 1200.0);
+            hz_[static_cast<size_t>(n)] = detail::clampFinite(freq, 1.0, 100000.0, refHz);
         }
         customLoaded_ = true;
         scaleName_ = description.empty() ? "Scala Custom" : description;
@@ -474,8 +496,11 @@ public:
             if (lhs.rfind("note ", 0) == 0) {
                 const int idx = std::atoi(lhs.c_str() + 5);
                 if (idx >= 0 && idx < 128) {
-                    parsedCents[static_cast<size_t>(idx)] = std::atof(t.c_str() + eq + 1);
-                    foundAny = true;
+                    const double c = std::atof(t.c_str() + eq + 1);
+                    if (std::isfinite(c)) {
+                        parsedCents[static_cast<size_t>(idx)] = c;
+                        foundAny = true;
+                    }
                 }
             }
         }
@@ -484,8 +509,10 @@ public:
 
         const double refA4 = a4Hz_ * std::pow(2.0, fineCents_ / 1200.0);
         const double c0Hz = refA4 * std::pow(2.0, -69.0 / 12.0);
-        for (int n = 0; n < 128; ++n)
-            hz_[static_cast<size_t>(n)] = c0Hz * std::pow(2.0, parsedCents[static_cast<size_t>(n)] / 1200.0);
+        for (int n = 0; n < 128; ++n) {
+            const double freq = c0Hz * std::pow(2.0, parsedCents[static_cast<size_t>(n)] / 1200.0);
+            hz_[static_cast<size_t>(n)] = detail::clampFinite(freq, 1.0, 100000.0, refA4);
+        }
         customLoaded_ = true;
         scaleName_ = "TUN Custom";
         return true;
@@ -524,8 +551,8 @@ private:
 // Pure velocity / aftertouch curve shaping (-1 = soft/concave, 0 = linear, +1 = hard/convex).
 inline float shapeCurve01(float x01, float curveNeg1To1) noexcept
 {
-    const float x = std::clamp(x01, 0.0f, 1.0f);
-    const float c = std::clamp(curveNeg1To1, -1.0f, 1.0f);
+    const float x = detail::clampFinite(x01, 0.0f, 1.0f, 0.0f);
+    const float c = detail::clampFinite(curveNeg1To1, -1.0f, 1.0f, 0.0f);
     if (std::abs(c) < 1e-4f)
         return x;
     const float expVal = std::pow(2.5f, -c);
@@ -742,14 +769,14 @@ struct ExtendedSettings
         rt.multicoreEnabled = xml->getBoolAttribute("multicoreEnabled", rt.multicoreEnabled);
         useOpenGl = xml->getBoolAttribute("useOpenGl", useOpenGl);
         rt.limiterMode = std::clamp(xml->getIntAttribute("limiterMode", rt.limiterMode), 0, 3);
-        rt.limiterCeilingDb = static_cast<float>(std::clamp(xml->getDoubleAttribute("limiterCeilingDb", rt.limiterCeilingDb), -12.0, 0.0));
-        rt.masterVolumeDb = static_cast<float>(std::clamp(xml->getDoubleAttribute("masterVolumeDb", rt.masterVolumeDb), -60.0, 12.0));
+        rt.limiterCeilingDb = static_cast<float>(detail::clampFinite(xml->getDoubleAttribute("limiterCeilingDb", rt.limiterCeilingDb), -12.0, 0.0, -0.3));
+        rt.masterVolumeDb = static_cast<float>(detail::clampFinite(xml->getDoubleAttribute("masterVolumeDb", rt.masterVolumeDb), -60.0, 12.0, 0.0));
         rt.lockMasterSection = xml->getBoolAttribute("lockMasterSection", rt.lockMasterSection);
 
         rt.ignoreProgramChange = xml->getBoolAttribute("ignoreProgramChange", rt.ignoreProgramChange);
         rt.midiChannelFilter = std::clamp(xml->getIntAttribute("midiChannelFilter", rt.midiChannelFilter), 0, 16);
-        rt.velocityCurve = static_cast<float>(std::clamp(xml->getDoubleAttribute("velocityCurve", rt.velocityCurve), -1.0, 1.0));
-        rt.aftertouchCurve = static_cast<float>(std::clamp(xml->getDoubleAttribute("aftertouchCurve", rt.aftertouchCurve), -1.0, 1.0));
+        rt.velocityCurve = static_cast<float>(detail::clampFinite(xml->getDoubleAttribute("velocityCurve", rt.velocityCurve), -1.0, 1.0, 0.0));
+        rt.aftertouchCurve = static_cast<float>(detail::clampFinite(xml->getDoubleAttribute("aftertouchCurve", rt.aftertouchCurve), -1.0, 1.0, 0.0));
         rt.sustainInverted = xml->getBoolAttribute("sustainInverted", rt.sustainInverted);
         rt.pitchBendRangeOverride = std::clamp(xml->getIntAttribute("pitchBendRangeOverride", rt.pitchBendRangeOverride), 0, 48);
         rt.mpeEnabled = xml->getBoolAttribute("mpeEnabled", rt.mpeEnabled);
@@ -757,22 +784,22 @@ struct ExtendedSettings
         rt.mpeMemberChannels = std::clamp(xml->getIntAttribute("mpeMemberChannels", rt.mpeMemberChannels), 1, 15);
         rt.mpePitchBendRange = std::clamp(xml->getIntAttribute("mpePitchBendRange", rt.mpePitchBendRange), 1, 96);
 
-        rt.masterTuneA4Hz = std::clamp(xml->getDoubleAttribute("masterTuneA4Hz", rt.masterTuneA4Hz), 415.0, 466.0);
-        rt.masterTuneCents = std::clamp(xml->getDoubleAttribute("masterTuneCents", rt.masterTuneCents), -100.0, 100.0);
+        rt.masterTuneA4Hz = detail::clampFinite(xml->getDoubleAttribute("masterTuneA4Hz", rt.masterTuneA4Hz), 415.0, 466.0, 440.0);
+        rt.masterTuneCents = detail::clampFinite(xml->getDoubleAttribute("masterTuneCents", rt.masterTuneCents), -100.0, 100.0, 0.0);
         rt.polyphonyLimit = std::clamp(xml->getIntAttribute("polyphonyLimit", rt.polyphonyLimit), 0, 64);
         rt.voiceStealPriority = std::clamp(xml->getIntAttribute("voiceStealPriority", rt.voiceStealPriority), 0, 3);
         rt.notePriority = std::clamp(xml->getIntAttribute("notePriority", rt.notePriority), 0, 2);
         rt.scaleLockRoot = std::clamp(xml->getIntAttribute("scaleLockRoot", rt.scaleLockRoot), 0, 11);
         rt.scaleLockType = std::clamp(xml->getIntAttribute("scaleLockType", rt.scaleLockType), 0, 11);
-        rt.vintageDrift = static_cast<float>(std::clamp(xml->getDoubleAttribute("vintageDrift", rt.vintageDrift), 0.0, 1.0));
-        rt.voiceSpread = static_cast<float>(std::clamp(xml->getDoubleAttribute("voiceSpread", rt.voiceSpread), 0.0, 1.0));
+        rt.vintageDrift = static_cast<float>(detail::clampFinite(xml->getDoubleAttribute("vintageDrift", rt.vintageDrift), 0.0, 1.0, 0.15));
+        rt.voiceSpread = static_cast<float>(detail::clampFinite(xml->getDoubleAttribute("voiceSpread", rt.voiceSpread), 0.0, 1.0, 0.0));
         rt.authenticDac = xml->getBoolAttribute("authenticDac", rt.authenticDac);
         sclFilePath = xml->getStringAttribute("sclFilePath", sclFilePath);
         kbmFilePath = xml->getStringAttribute("kbmFilePath", kbmFilePath);
         tunFilePath = xml->getStringAttribute("tunFilePath", tunFilePath);
 
         qwertyCaptureEnabled = xml->getBoolAttribute("qwertyCaptureEnabled", qwertyCaptureEnabled);
-        uiScale = static_cast<float>(std::clamp(xml->getDoubleAttribute("uiScale", uiScale), 0.4, 2.0));
+        uiScale = static_cast<float>(detail::clampFinite(xml->getDoubleAttribute("uiScale", uiScale), 0.4, 2.0, 1.0));
         theme = static_cast<UiTheme>(std::clamp(xml->getIntAttribute("theme", static_cast<int>(theme)), 0, 2));
         scrollWheelEnabled = xml->getBoolAttribute("scrollWheelEnabled", scrollWheelEnabled);
         tooltipsEnabled = xml->getBoolAttribute("tooltipsEnabled", tooltipsEnabled);
@@ -789,7 +816,7 @@ struct ExtendedSettings
                     continue;
                 auto &m = macros[static_cast<size_t>(idx)];
                 m.name = mEl->getStringAttribute("name", "Macro " + juce::String(idx + 1));
-                m.value = static_cast<float>(std::clamp(mEl->getDoubleAttribute("value", 0.0), 0.0, 1.0));
+                m.value = static_cast<float>(detail::clampFinite(mEl->getDoubleAttribute("value", 0.0), 0.0, 1.0, 0.0));
                 for (auto &tgt : m.targets)
                     tgt = {};
                 for (auto *tEl : mEl->getChildIterator()) {
@@ -800,7 +827,7 @@ struct ExtendedSettings
                         continue;
                     auto &tgt = m.targets[static_cast<size_t>(slot)];
                     tgt.paramId = tEl->getStringAttribute("paramId");
-                    tgt.depth = static_cast<float>(std::clamp(tEl->getDoubleAttribute("depth", 0.0), -1.0, 1.0));
+                    tgt.depth = static_cast<float>(detail::clampFinite(tEl->getDoubleAttribute("depth", 0.0), -1.0, 1.0, 0.0));
                     tgt.bipolar = tEl->getBoolAttribute("bipolar", false);
                 }
             }

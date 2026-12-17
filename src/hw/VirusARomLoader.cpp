@@ -27,6 +27,9 @@ namespace virusa {
 
 namespace {
 
+constexpr size_t kMaxInflateBytes = 16u * 1024u * 1024u;
+constexpr size_t kMaxInitialReserveBytes = 2u * 1024u * 1024u;
+
 inline uint16_t readLE16(const uint8_t* p) {
     return static_cast<uint16_t>(p[0] | (uint16_t(p[1]) << 8));
 }
@@ -218,8 +221,10 @@ bool applyVirusASysexFrame(const uint8_t* msg, size_t len,
     const uint32_t hi = msg[6];
     const uint32_t lo = msg[7];
     const size_t secOff = (((hi << 2) | (lo & 3u)) * 64u);
+    if (secOff + 64u > VirusARomImage::kSectorSize)
+        return false;
     const size_t base = static_cast<size_t>(currentSector) * VirusARomImage::kSectorSize + secOff;
-    if (base + 64 > flash.size())
+    if (base + 64u > flash.size())
         return false;
 
     // Access Virus A flash frames encode each byte low-nibble first.
@@ -238,14 +243,16 @@ bool decodeSmfToFlash(const uint8_t* data, size_t size,
     if (!data || size < 14 || std::memcmp(data, "MThd", 4) != 0)
         return false;
     const uint32_t hdrLen = readBE32(data + 4);
-    size_t pos = 8 + hdrLen;
+    if (size_t(hdrLen) > size - 8u)
+        return false;
+    size_t pos = 8u + size_t(hdrLen);
     int currentSector = -1;
 
-    while (pos + 8 <= size) {
+    while (size - pos >= 8u) {
         const bool isTrack = std::memcmp(data + pos, "MTrk", 4) == 0;
         const uint32_t chunkLen = readBE32(data + pos + 4);
-        pos += 8;
-        const size_t end = std::min(size, pos + size_t(chunkLen));
+        pos += 8u;
+        const size_t end = pos + std::min(size - pos, size_t(chunkLen));
         if (!isTrack) {
             pos = end;
             continue;
@@ -262,24 +269,26 @@ bool decodeSmfToFlash(const uint8_t* data, size_t size,
             if (st == 0xF0 || st == 0xF7) {
                 ++p;
                 uint32_t slen = 0;
-                if (!readSmfVlq(data, end, p, slen) || p + slen > end)
+                if (!readSmfVlq(data, end, p, slen) || size_t(slen) > end - p)
                     return false;
-                if (st == 0xF0) {
+                if (st == 0xF0 && (slen == 10u || slen == 137u)) {
                     frame.clear();
                     frame.push_back(0xF0);
-                    frame.insert(frame.end(), data + p, data + p + slen);
+                    frame.insert(frame.end(), data + p, data + p + size_t(slen));
                     if (!applyVirusASysexFrame(frame.data(), frame.size(), currentSector, flash, framesApplied))
                         return false;
                 }
-                p += slen;
+                p += size_t(slen);
                 continue;
             }
             if (st == 0xFF) {
-                p += 2;
-                uint32_t mlen = 0;
-                if (p > end || !readSmfVlq(data, end, p, mlen) || p + mlen > end)
+                if (end - p < 2u)
                     break;
-                p += mlen;
+                p += 2u;
+                uint32_t mlen = 0;
+                if (!readSmfVlq(data, end, p, mlen) || size_t(mlen) > end - p)
+                    break;
+                p += size_t(mlen);
                 continue;
             }
             break;
@@ -349,15 +358,15 @@ bool tryLoadFromZipBuffer(const uint8_t* data, size_t size,
 
     const uint16_t numEntries = readLE16(data + eocd + 10);
     const uint32_t cdOffset = readLE32(data + eocd + 16);
-    if (cdOffset >= size)
+    if (size_t(cdOffset) >= size)
         return false;
 
     std::vector<uint8_t> firstMid;
     std::vector<uint8_t> secondMid;
     std::vector<uint8_t> rawBin;
 
-    size_t pos = cdOffset;
-    for (uint16_t e = 0; e < numEntries && pos + 46 <= size; ++e) {
+    size_t pos = size_t(cdOffset);
+    for (uint16_t e = 0; e < numEntries && size - pos >= 46u; ++e) {
         if (readLE32(data + pos) != 0x02014B50u)
             break;
         const uint16_t method = readLE16(data + pos + 10);
@@ -367,10 +376,13 @@ bool tryLoadFromZipBuffer(const uint8_t* data, size_t size,
         const uint16_t extraLen = readLE16(data + pos + 30);
         const uint16_t cmtLen = readLE16(data + pos + 32);
         const uint32_t locOff = readLE32(data + pos + 42);
-        if (pos + 46 + nameLen > size)
+        if (size_t(nameLen) > size - pos - 46u)
             break;
-        const std::string entryName(reinterpret_cast<const char*>(data + pos + 46), nameLen);
-        pos += 46 + nameLen + extraLen + cmtLen;
+        const std::string entryName(reinterpret_cast<const char*>(data + pos + 46u), nameLen);
+        const size_t entrySpan = 46u + size_t(nameLen) + size_t(extraLen) + size_t(cmtLen);
+        if (entrySpan > size - pos)
+            break;
+        pos += entrySpan;
 
         const std::string low = toLowerCopy(entryName);
         if (low.find("os chunks") != std::string::npos)
@@ -382,20 +394,27 @@ bool tryLoadFromZipBuffer(const uint8_t* data, size_t size,
                             low.compare(low.size() - 4, 4, ".bin") == 0);
         if (!isFirst && !isSecond && !isBin)
             continue;
-        if (locOff + 30 > size || readLE32(data + locOff) != 0x04034B50u)
+        if (size_t(uncompSz) > kMaxInflateBytes || size_t(compSize) > kMaxInflateBytes)
+            continue;
+        if (size_t(locOff) > size || size - size_t(locOff) < 30u ||
+            readLE32(data + size_t(locOff)) != 0x04034B50u)
             continue;
 
-        const uint16_t lNameLen = readLE16(data + locOff + 26);
-        const uint16_t lExtraLen = readLE16(data + locOff + 28);
-        const size_t dataOff = size_t(locOff) + 30 + lNameLen + lExtraLen;
-        if (dataOff + compSize > size)
+        const uint16_t lNameLen = readLE16(data + size_t(locOff) + 26u);
+        const uint16_t lExtraLen = readLE16(data + size_t(locOff) + 28u);
+        const size_t localHdrLen = 30u + size_t(lNameLen) + size_t(lExtraLen);
+        if (localHdrLen > size - size_t(locOff))
+            continue;
+        const size_t dataOff = size_t(locOff) + localHdrLen;
+        if (size_t(compSize) > size - dataOff)
             continue;
 
         std::vector<uint8_t> extracted;
         if (method == 0) {
-            extracted.assign(data + dataOff, data + dataOff + compSize);
+            extracted.assign(data + dataOff, data + dataOff + size_t(compSize));
         }
-        if (method == 8 && !VirusARomLoader::inflateRaw(data + dataOff, compSize, extracted, uncompSz))
+        if (method == 8 &&
+            !VirusARomLoader::inflateRaw(data + dataOff, size_t(compSize), extracted, size_t(uncompSz)))
             continue;
         if (method != 0 && method != 8)
             continue;
@@ -584,8 +603,10 @@ bool VirusARomLoader::inflateRaw(const uint8_t* src, size_t srcLen,
     };
 
     out.clear();
+    if ((!src && srcLen > 0) || expectedLen > kMaxInflateBytes)
+        return false;
     if (expectedLen > 0)
-        out.reserve(expectedLen);
+        out.reserve(std::min(expectedLen, kMaxInitialReserveBytes));
 
     BitReader br{ src, srcLen, 0, 0, 0 };
     int bfinal = 0;
@@ -597,15 +618,16 @@ bool VirusARomLoader::inflateRaw(const uint8_t* src, size_t srcLen,
 
         if (btype == 0) {
             br.alignByte();
-            if (br.pos + 4 > br.size)
+            if (br.size - br.pos < 4u)
                 return false;
             const uint16_t len = readLE16(br.data + br.pos);
-            const uint16_t nlen = readLE16(br.data + br.pos + 2);
-            br.pos += 4;
-            if ((len ^ 0xFFFFu) != nlen || br.pos + len > br.size)
+            const uint16_t nlen = readLE16(br.data + br.pos + 2u);
+            br.pos += 4u;
+            if ((len ^ 0xFFFFu) != nlen || size_t(len) > br.size - br.pos ||
+                size_t(len) > kMaxInflateBytes - out.size())
                 return false;
-            out.insert(out.end(), br.data + br.pos, br.data + br.pos + len);
-            br.pos += len;
+            out.insert(out.end(), br.data + br.pos, br.data + br.pos + size_t(len));
+            br.pos += size_t(len);
             continue;
         }
 
@@ -623,9 +645,14 @@ bool VirusARomLoader::inflateRaw(const uint8_t* src, size_t srcLen,
                 return false;
         }
         if (btype == 2) {
-            const int hlit = br.readBits(5) + 257;
-            const int hdist = br.readBits(5) + 1;
-            const int hclen = br.readBits(4) + 4;
+            const int hlitRaw = br.readBits(5);
+            const int hdistRaw = br.readBits(5);
+            const int hclenRaw = br.readBits(4);
+            if (hlitRaw < 0 || hdistRaw < 0 || hclenRaw < 0)
+                return false;
+            const int hlit = hlitRaw + 257;
+            const int hdist = hdistRaw + 1;
+            const int hclen = hclenRaw + 4;
             if (hlit > 286 || hdist > 30 || hclen > 19)
                 return false;
 
@@ -653,16 +680,22 @@ bool VirusARomLoader::inflateRaw(const uint8_t* src, size_t srcLen,
                 if (sym == 16) {
                     if (idx == 0)
                         return false;
-                    const int rep = br.readBits(2) + 3;
-                    if (rep < 3 || idx + rep > hlit + hdist)
+                    const int repRaw = br.readBits(2);
+                    if (repRaw < 0)
+                        return false;
+                    const int rep = repRaw + 3;
+                    if (idx + rep > hlit + hdist)
                         return false;
                     const int prev = lengths[static_cast<size_t>(idx - 1)];
                     for (int r = 0; r < rep; ++r)
                         lengths[static_cast<size_t>(idx++)] = prev;
                     continue;
                 }
-                const int rep = (sym == 17) ? (br.readBits(3) + 3) : (br.readBits(7) + 11);
-                if (rep < 3 || idx + rep > hlit + hdist)
+                const int repRaw = (sym == 17) ? br.readBits(3) : br.readBits(7);
+                if (repRaw < 0)
+                    return false;
+                const int rep = repRaw + ((sym == 17) ? 3 : 11);
+                if (idx + rep > hlit + hdist)
                     return false;
                 idx += rep;
             }
@@ -676,6 +709,8 @@ bool VirusARomLoader::inflateRaw(const uint8_t* src, size_t srcLen,
             if (sym < 0)
                 return false;
             if (sym < 256) {
+                if (out.size() >= kMaxInflateBytes)
+                    return false;
                 out.push_back(static_cast<uint8_t>(sym));
                 continue;
             }
@@ -697,7 +732,8 @@ bool VirusARomLoader::inflateRaw(const uint8_t* src, size_t srcLen,
             if (dext < 0)
                 return false;
             const size_t dist = static_cast<size_t>(kDistBase[dsym] + dext);
-            if (dist == 0 || dist > out.size())
+            if (dist == 0 || dist > out.size() ||
+                static_cast<size_t>(matchLen) > kMaxInflateBytes - out.size())
                 return false;
             const size_t mpos = out.size() - dist;
             for (int k = 0; k < matchLen; ++k)

@@ -37,11 +37,25 @@ cmake --build build --config Release --parallel 4
 ctest --test-dir build -C Release --output-on-failure
 ```
 
+On **Windows**, pass `-T ClangCL` when configuring (matching CI and [`build.ps1`](build.ps1)) so Visual Studio builds with ClangCL and the computed-goto DSP interpreter instead of MSVC `cl.exe`:
+
+```powershell
+cmake -S . -B build -T ClangCL -DCMAKE_BUILD_TYPE=Release
+```
+
+You can also run `./build.ps1` to configure, build, test, and package the Windows `.zip` archive in one step (pass `-Toolset ""` to fall back to MSVC `cl.exe`).
+
 Optional CMake flags:
 - `-DOPENAMVIRUSA_JUCE_DIR=<path>` — use a local JUCE 8.0.9 checkout instead of `FetchContent`.
 - `-DOPENAM_CLAP_DIR=<path>` — use a local `clap-juce-extensions` checkout.
+- `-DOPENAM_BUILD_CLAP=ON|OFF` — build the CLAP plugin format via `clap-juce-extensions` (default `ON`).
 - `-DOPENAM_VIRUSA_EMBED_ROM_PATH=<path>` — embed a custom 512 KB Virus A ROM image.
-- `-DOPENAM_VIRUSA_TRADEMARK_FREE=ON` — replace `VIRUS` / `access` faceplate silkscreen marks with `OpenAM-VirusA`.
+- `-DOPENAM_VIRUSA_TRADEMARK_FREE=ON` — replace `VIRUS` / `access` faceplate silkscreen marks with `OpenAM-VirusA` (default `OFF`).
+- `-DOPENAMVIRUSA_BUILD_PLUGIN=ON|OFF` — build the JUCE VST3 / AU / CLAP / LV2 / Standalone plugin targets (default `ON`).
+- `-DOPENAMVIRUSA_BUILD_TESTS=ON|OFF` — build standalone C++17 ROM, hardware, and UI tests (default `ON`).
+- `-DOPENAMVIRUSA_SNAPSHOT=ON|OFF` — build the `OpenAMVirusAShot` headless screenshot and UI verification tool (default `ON`).
+- `-DOPENAM_ASIO_SDK_DIR=<path>` — optional Steinberg ASIO SDK root directory on Windows (defaults to WASAPI Low-Latency & Exclusive + DirectSound; also honors `ASIO_SDK_DIR`).
+- `-DOPENAM_ENABLE_JACK=ON|OFF` — enable the Linux JACK audio driver when `libjack` is available (default `ON`).
 
 ## Firmware ROM & Licensing
 

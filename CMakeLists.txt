@@ -44,12 +44,18 @@ set_target_properties(virusa_core PROPERTIES POSITION_INDEPENDENT_CODE ON)
 target_include_directories(virusa_core PUBLIC src)
 if(MSVC)
     target_compile_definitions(virusa_core PRIVATE _CRT_SECURE_NO_WARNINGS)
-    target_compile_options(virusa_core PRIVATE /O2 /Oi /Ot /fp:precise /W3)
+    target_compile_options(virusa_core PRIVATE
+        $<$<NOT:$<CONFIG:Debug>>:/O2>
+        $<$<NOT:$<CONFIG:Debug>>:/Oi>
+        $<$<NOT:$<CONFIG:Debug>>:/Ot>
+        /fp:precise /W3)
     if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
-        target_compile_options(virusa_core PRIVATE /clang:-O3)
+        target_compile_options(virusa_core PRIVATE $<$<NOT:$<CONFIG:Debug>>:/clang:-O3>)
     endif()
 else()
-    target_compile_options(virusa_core PRIVATE -O3 -ffp-contract=off -Wall -Wextra -Wshadow -iquote ${CMAKE_CURRENT_SOURCE_DIR})
+    target_compile_options(virusa_core PRIVATE
+        $<$<NOT:$<CONFIG:Debug>>:-O3>
+        -ffp-contract=off -Wall -Wextra -Wshadow -iquote "${CMAKE_CURRENT_SOURCE_DIR}")
 endif()
 
 if(OPENAMVIRUSA_BUILD_TESTS)
@@ -99,7 +105,8 @@ if(OPENAMVIRUSA_BUILD_PLUGIN)
         VST3_CATEGORIES Instrument Synth
         AU_MAIN_TYPE kAudioUnitType_MusicDevice
         ICON_BIG "${CMAKE_CURRENT_SOURCE_DIR}/assets/icon.png"
-        MICROPHONE_PERMISSION_ENABLED FALSE)
+        MICROPHONE_PERMISSION_ENABLED TRUE
+        MICROPHONE_PERMISSION_TEXT "OpenAM-VirusA uses audio input to process external audio through the EXT IN input.")
 
     juce_add_binary_data(OpenAMVirusAFonts
         NAMESPACE virusafonts
@@ -115,9 +122,12 @@ if(OPENAMVIRUSA_BUILD_PLUGIN)
         roms/First_A_28.mid
         roms/second_A_28.mid)
     set(VIRUSA_ROM_DEFS OPENAM_VIRUSA_BUNDLED_ROM=1)
-    if(OPENAM_VIRUSA_EMBED_ROM_PATH AND EXISTS "${OPENAM_VIRUSA_EMBED_ROM_PATH}")
-        configure_file("${OPENAM_VIRUSA_EMBED_ROM_PATH}" "${CMAKE_BINARY_DIR}/virus_a_embed.bin" COPYONLY)
-        list(APPEND VIRUSA_ROM_SOURCES "${CMAKE_BINARY_DIR}/virus_a_embed.bin")
+    if(OPENAM_VIRUSA_EMBED_ROM_PATH)
+        if(NOT EXISTS "${OPENAM_VIRUSA_EMBED_ROM_PATH}")
+            message(FATAL_ERROR "OPENAM_VIRUSA_EMBED_ROM_PATH does not exist: ${OPENAM_VIRUSA_EMBED_ROM_PATH}")
+        endif()
+        configure_file("${OPENAM_VIRUSA_EMBED_ROM_PATH}" "${CMAKE_CURRENT_BINARY_DIR}/virus_a_embed.bin" COPYONLY)
+        list(APPEND VIRUSA_ROM_SOURCES "${CMAKE_CURRENT_BINARY_DIR}/virus_a_embed.bin")
         list(APPEND VIRUSA_ROM_DEFS OPENAM_VIRUSA_EMBED_ROM_BIN=1)
     endif()
 
@@ -151,7 +161,7 @@ if(OPENAMVIRUSA_BUILD_PLUGIN)
         ${VIRUSA_ROM_DEFS}
         ${VIRUSA_BRAND_DEF})
     if(NOT MSVC)
-        target_compile_options(OpenAMVirusA PRIVATE -iquote ${CMAKE_CURRENT_SOURCE_DIR})
+        target_compile_options(OpenAMVirusA PRIVATE -iquote "${CMAKE_CURRENT_SOURCE_DIR}")
     endif()
     target_link_libraries(OpenAMVirusA
         PRIVATE
@@ -169,58 +179,32 @@ if(OPENAMVIRUSA_BUILD_PLUGIN)
     openam_add_clap_target(OpenAMVirusA "com.alanmarcero.openamvirusa" instrument synthesizer polyphonic stereo)
     openam_sign_macos_bundles(OpenAMVirusA)
 
-    if(OPENAMVIRUSA_SNAPSHOT)
-        juce_add_console_app(OpenAMVirusAShot PRODUCT_NAME "OpenAMVirusAShot")
-        target_sources(OpenAMVirusAShot PRIVATE tools/snapshot.cpp ${OPENAMVIRUSA_PLUGIN_SOURCES})
-        target_include_directories(OpenAMVirusAShot PRIVATE src)
-        target_compile_definitions(OpenAMVirusAShot PRIVATE
-            JUCE_WEB_BROWSER=0
-            JUCE_USE_CURL=0
-            JUCE_DISPLAY_SPLASH_SCREEN=0
-            JUCE_REPORT_APP_USAGE=0
-            JUCE_STANDALONE_APPLICATION=1
+    # Reuse OpenAMVirusA's _SharedCode static archive so plugin sources and JUCE modules compile once.
+    function(openam_virusa_add_console_tool TARGET_NAME SOURCE_FILE)
+        add_executable(${TARGET_NAME} "${SOURCE_FILE}")
+        target_include_directories(${TARGET_NAME} PRIVATE
+            $<TARGET_PROPERTY:OpenAMVirusA,INCLUDE_DIRECTORIES>)
+        target_compile_definitions(${TARGET_NAME} PRIVATE
             JucePlugin_Build_Standalone=0
-            JUCE_MODAL_LOOPS_PERMITTED=1
-            ${VIRUSA_ROM_DEFS}
-            ${VIRUSA_BRAND_DEF})
+            $<$<PLATFORM_ID:Windows>:_CONSOLE=1>)
+        set_target_properties(${TARGET_NAME} PROPERTIES
+            RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/${TARGET_NAME}_artefacts/$<CONFIG>"
+            C_VISIBILITY_PRESET hidden
+            CXX_VISIBILITY_PRESET hidden
+            VISIBILITY_INLINES_HIDDEN TRUE)
         if(NOT MSVC)
-            target_compile_options(OpenAMVirusAShot PRIVATE -iquote ${CMAKE_CURRENT_SOURCE_DIR})
+            target_compile_options(${TARGET_NAME} PRIVATE -iquote "${CMAKE_CURRENT_SOURCE_DIR}")
         endif()
-        target_link_libraries(OpenAMVirusAShot PRIVATE
-            virusa_core
-            OpenAMVirusAFonts
-            OpenAMVirusARoms
-            $<$<PLATFORM_ID:Linux>:atomic>
-            juce::juce_audio_utils
-            juce::juce_gui_extra
-            juce::juce_recommended_config_flags)
+        target_link_libraries(${TARGET_NAME} PRIVATE OpenAMVirusA)
+    endfunction()
+
+    if(OPENAMVIRUSA_SNAPSHOT)
+        openam_virusa_add_console_tool(OpenAMVirusAShot tools/snapshot.cpp)
         add_test(NAME test_virusa_ui_invariants COMMAND OpenAMVirusAShot --verify-ui)
     endif()
 
     if(OPENAMVIRUSA_BUILD_TESTS)
-        juce_add_console_app(test_virusa_ui PRODUCT_NAME "test_virusa_ui")
-        target_sources(test_virusa_ui PRIVATE tests/test_virusa_ui.cpp ${OPENAMVIRUSA_PLUGIN_SOURCES})
-        target_include_directories(test_virusa_ui PRIVATE src)
-        target_compile_definitions(test_virusa_ui PRIVATE
-            JUCE_WEB_BROWSER=0
-            JUCE_USE_CURL=0
-            JUCE_DISPLAY_SPLASH_SCREEN=0
-            JUCE_REPORT_APP_USAGE=0
-            JUCE_STANDALONE_APPLICATION=1
-            JucePlugin_Build_Standalone=0
-            ${VIRUSA_ROM_DEFS}
-            ${VIRUSA_BRAND_DEF})
-        if(NOT MSVC)
-            target_compile_options(test_virusa_ui PRIVATE -iquote ${CMAKE_CURRENT_SOURCE_DIR})
-        endif()
-        target_link_libraries(test_virusa_ui PRIVATE
-            virusa_core
-            OpenAMVirusAFonts
-            OpenAMVirusARoms
-            $<$<PLATFORM_ID:Linux>:atomic>
-            juce::juce_audio_utils
-            juce::juce_gui_extra
-            juce::juce_recommended_config_flags)
+        openam_virusa_add_console_tool(test_virusa_ui tests/test_virusa_ui.cpp)
         add_test(NAME test_virusa_ui COMMAND test_virusa_ui)
     endif()
 endif()

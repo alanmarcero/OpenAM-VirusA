@@ -5,6 +5,7 @@
 #include <juce_core/juce_core.h>
 #include <algorithm>
 #include <cstdint>
+#include <limits>
 #include <map>
 #include <random>
 #include <set>
@@ -252,8 +253,15 @@ public:
     juce::String createPlaylist(const juce::String &name)
     {
         Playlist pl;
-        pl.id = "pl_" + juce::String::toHexString(static_cast<juce::int64>(
-                    fnv1a64(name.toRawUTF8(), name.getNumBytesAsUTF8()) ^ static_cast<uint64_t>(playlists_.size() + 1)));
+        const uint64_t baseHash = fnv1a64(name.toRawUTF8(), name.getNumBytesAsUTF8());
+        uint64_t nonce = static_cast<uint64_t>(playlists_.size() + 1);
+        auto idExists = [this](const juce::String &candidate) {
+            return std::any_of(playlists_.begin(), playlists_.end(),
+                               [&](const Playlist &existing) { return existing.id == candidate; });
+        };
+        do {
+            pl.id = "pl_" + juce::String::toHexString(static_cast<juce::int64>(baseHash ^ nonce++));
+        } while (idExists(pl.id));
         pl.name = name.trim().isEmpty() ? "Setlist" : name.trim();
         playlists_.push_back(pl);
         saveDatabase();
@@ -440,6 +448,8 @@ public:
     // Portable .zip pack export / import (using JUCE built-in ZipFile / ZipFile::Builder).
     static bool exportFilesToZip(const juce::File &destZip, const std::vector<juce::File> &files)
     {
+        if (destZip == juce::File())
+            return false;
         juce::ZipFile::Builder builder;
         for (const auto &f : files) {
             if (f.existsAsFile())
@@ -460,24 +470,56 @@ public:
     static bool extractZipToFolder(const juce::File &zipFile, const juce::File &destFolder,
                                    std::vector<juce::File> &outExtracted)
     {
-        juce::ZipFile zip(zipFile);
-        if (zip.getNumEntries() <= 0)
+        static constexpr int kMaxEntries = 4096;
+        static constexpr int64_t kMaxEntryBytes = 16LL * 1024LL * 1024LL;
+        static constexpr int64_t kMaxTotalBytes = 64LL * 1024LL * 1024LL;
+
+        if (destFolder == juce::File())
             return false;
-        destFolder.createDirectory();
-        for (int i = 0; i < zip.getNumEntries(); ++i) {
+        juce::ZipFile zip(zipFile);
+        const int numEntries = zip.getNumEntries();
+        if (numEntries <= 0 || numEntries > kMaxEntries)
+            return false;
+        if (!destFolder.createDirectory().wasOk())
+            return false;
+
+        std::set<juce::String> usedNames;
+        int64_t totalReadBytes = 0;
+
+        for (int i = 0; i < numEntries; ++i) {
+            const int64_t remaining = kMaxTotalBytes - totalReadBytes;
+            if (remaining <= 0)
+                break;
             const auto *entry = zip.getEntry(i);
-            if (entry == nullptr || entry->filename.endsWithChar('/') || entry->filename.endsWithChar('\\'))
+            if (entry == nullptr || entry->isSymbolicLink)
                 continue;
-            const auto leafName = juce::File::createLegalFileName(juce::File(entry->filename).getFileName());
-            if (leafName.isEmpty() || leafName.startsWith("._"))
+            const int64_t readCap = std::min(kMaxEntryBytes, remaining);
+            if (entry->uncompressedSize < 0 || entry->uncompressedSize > readCap)
                 continue;
-            const auto target = destFolder.getChildFile(leafName);
-            if (auto in = std::unique_ptr<juce::InputStream>(zip.createStreamForEntry(i))) {
-                juce::MemoryBlock mb;
-                in->readIntoMemoryBlock(mb);
-                if (target.replaceWithData(mb.getData(), mb.getSize()))
-                    outExtracted.push_back(target);
+            const auto legalLeaf = sanitizeZipEntryLeaf(entry->filename);
+            if (legalLeaf.isEmpty())
+                continue;
+            auto in = std::unique_ptr<juce::InputStream>(zip.createStreamForEntry(i));
+            if (in == nullptr)
+                continue;
+            juce::MemoryBlock mb;
+            in->readIntoMemoryBlock(mb, static_cast<juce::pointer_sized_int>(readCap + 1));
+            const auto readBytes = static_cast<int64_t>(mb.getSize());
+            totalReadBytes += readBytes;
+            if (readBytes > readCap) {
+                if (totalReadBytes > kMaxTotalBytes)
+                    break;
+                continue;
             }
+            const auto finalLeaf = deduplicateLeafName(legalLeaf, usedNames);
+            if (finalLeaf.isEmpty())
+                continue;
+            const auto target = destFolder.getChildFile(finalLeaf);
+            if (!target.isAChildOf(destFolder) || target.getParentDirectory() != destFolder || target.isSymbolicLink())
+                continue;
+            const void *payload = (mb.getSize() > 0) ? mb.getData() : "";
+            if (target.replaceWithData(payload, mb.getSize()))
+                outExtracted.push_back(target);
         }
         return !outExtracted.empty();
     }
@@ -486,6 +528,8 @@ public:
     static bool writeFxpChunk(const juce::File &destFile, uint32_t pluginIdFourCC,
                               const juce::String &programName, const juce::MemoryBlock &chunk)
     {
+        if (destFile == juce::File() || chunk.getSize() > static_cast<size_t>(std::numeric_limits<uint32_t>::max() - 52u))
+            return false;
         juce::MemoryOutputStream out;
         auto writeBE32 = [&](uint32_t v) { out.writeIntBigEndian(static_cast<int>(v)); };
         const uint32_t chunkSize = static_cast<uint32_t>(chunk.getSize());
@@ -526,10 +570,16 @@ public:
         in.read(prgName, 28);
         outName = juce::String::fromUTF8(prgName).trim();
         const uint32_t chunkSize = static_cast<uint32_t>(in.readIntBigEndian());
-        if (chunkSize == 0 || static_cast<int64_t>(chunkSize) > in.getNumBytesRemaining())
+        if (chunkSize == 0
+            || static_cast<int64_t>(chunkSize) > static_cast<int64_t>(std::numeric_limits<int>::max())
+            || static_cast<int64_t>(chunkSize) > in.getNumBytesRemaining()) {
             return false;
+        }
         outChunk.setSize(chunkSize);
-        in.read(outChunk.getData(), static_cast<int>(chunkSize));
+        if (in.read(outChunk.getData(), static_cast<int>(chunkSize)) != static_cast<int>(chunkSize)) {
+            outChunk.reset();
+            return false;
+        }
         return true;
     }
 
@@ -654,9 +704,10 @@ public:
                         auto *eObj = ev.getDynamicObject();
                         if (eObj == nullptr)
                             continue;
+                        const int rawPc = eObj->hasProperty("pc") ? static_cast<int>(eObj->getProperty("pc")) : -1;
                         pl.entries.push_back({
                             eObj->getProperty("uri").toString(),
-                            static_cast<int>(eObj->getProperty("pc"))
+                            (rawPc >= 0 && rawPc <= 127) ? rawPc : -1
                         });
                     }
                 }
@@ -745,6 +796,45 @@ public:
     }
 
 private:
+    static juce::String sanitizeZipEntryLeaf(const juce::String &rawPath)
+    {
+        if (rawPath.isEmpty() || rawPath.endsWithChar('/') || rawPath.endsWithChar('\\'))
+            return {};
+        if (rawPath.startsWithChar('/') || rawPath.startsWithChar('\\') || rawPath.containsChar(':'))
+            return {};
+
+        const auto parts = juce::StringArray::fromTokens(rawPath, "/\\", "");
+        juce::String lastSegment;
+        for (const auto &seg : parts) {
+            if (seg.isEmpty() || seg == ".")
+                continue;
+            if (seg == "..")
+                return {};
+            lastSegment = seg;
+        }
+        if (lastSegment.isEmpty() || lastSegment.startsWith("._"))
+            return {};
+        const auto legal = juce::File::createLegalFileName(lastSegment).trim();
+        if (legal.isEmpty() || legal == "." || legal == ".." || legal.startsWith("._"))
+            return {};
+        return legal;
+    }
+
+    static juce::String deduplicateLeafName(const juce::String &legalLeaf, std::set<juce::String> &usedLower)
+    {
+        if (usedLower.insert(legalLeaf.toLowerCase()).second)
+            return legalLeaf;
+        const int dot = legalLeaf.lastIndexOfChar('.');
+        const juce::String stem = (dot > 0) ? legalLeaf.substring(0, dot) : legalLeaf;
+        const juce::String ext = (dot > 0) ? legalLeaf.substring(dot) : juce::String{};
+        for (int suffix = 2; suffix < 10000; ++suffix) {
+            const auto candidate = stem + "_" + juce::String(suffix) + ext;
+            if (usedLower.insert(candidate.toLowerCase()).second)
+                return candidate;
+        }
+        return {};
+    }
+
     static juce::String lockNameFor(const juce::File &f)
     {
         return "OpenAMSuite_PatchDB_" + juce::String::toHexString(

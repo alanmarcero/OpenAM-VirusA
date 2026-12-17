@@ -46,6 +46,62 @@ void testSyntheticSmfDecoder() {
           "CRC-32 matches IEEE 802.3 check value");
 }
 
+void writeLE16(std::vector<uint8_t>& buf, size_t off, uint16_t v) {
+    buf[off] = static_cast<uint8_t>(v & 0xFFu);
+    buf[off + 1u] = static_cast<uint8_t>((v >> 8) & 0xFFu);
+}
+
+void writeLE32(std::vector<uint8_t>& buf, size_t off, uint32_t v) {
+    buf[off] = static_cast<uint8_t>(v & 0xFFu);
+    buf[off + 1u] = static_cast<uint8_t>((v >> 8) & 0xFFu);
+    buf[off + 2u] = static_cast<uint8_t>((v >> 16) & 0xFFu);
+    buf[off + 3u] = static_cast<uint8_t>((v >> 24) & 0xFFu);
+}
+
+void testMalformedZipBounds() {
+    auto buildZipWithLocOff = [](uint32_t locOff, uint32_t compSz, uint32_t uncompSz,
+                                 uint16_t extraLen, uint16_t cmtLen) {
+        const std::string name = "rom.bin";
+        const size_t cdOff = 30u;
+        const size_t cdSz = 46u + name.size();
+        const size_t eocdOff = cdOff + cdSz;
+        std::vector<uint8_t> z(eocdOff + 22u, 0u);
+        // Local header magic so loadFromMemory dispatches to the ZIP parser.
+        writeLE32(z, 0u, 0x04034B50u);
+        // Central directory entry.
+        writeLE32(z, cdOff + 0u, 0x02014B50u);
+        writeLE16(z, cdOff + 10u, 0u); // stored
+        writeLE32(z, cdOff + 20u, compSz);
+        writeLE32(z, cdOff + 24u, uncompSz);
+        writeLE16(z, cdOff + 28u, static_cast<uint16_t>(name.size()));
+        writeLE16(z, cdOff + 30u, extraLen);
+        writeLE16(z, cdOff + 32u, cmtLen);
+        writeLE32(z, cdOff + 42u, locOff);
+        std::memcpy(z.data() + cdOff + 46u, name.data(), name.size());
+        // EOCD record.
+        writeLE32(z, eocdOff + 0u, 0x06054B50u);
+        writeLE16(z, eocdOff + 8u, 1u);
+        writeLE16(z, eocdOff + 10u, 1u);
+        writeLE32(z, eocdOff + 12u, static_cast<uint32_t>(cdSz));
+        writeLE32(z, eocdOff + 16u, static_cast<uint32_t>(cdOff));
+        return z;
+    };
+
+    virusa::VirusARomImage img;
+    const auto zWrap = buildZipWithLocOff(0xFFFFFFF0u, 16u, 16u, 0u, 0u);
+    check(!virusa::VirusARomLoader::loadFromMemory(zWrap.data(), zWrap.size(), "wrap.zip", img) && !img.valid,
+          "Malformed ZIP with locOff=0xFFFFFFF0 (locOff+30 overflow) is cleanly rejected");
+    const auto zMax = buildZipWithLocOff(0xFFFFFFFFu, 16u, 16u, 0u, 0u);
+    check(!virusa::VirusARomLoader::loadFromMemory(zMax.data(), zMax.size(), "max.zip", img) && !img.valid,
+          "Malformed ZIP with locOff=0xFFFFFFFF is cleanly rejected");
+    const auto zHuge = buildZipWithLocOff(0u, 0xFFFFFFFFu, 0xFFFFFFFFu, 0u, 0u);
+    check(!virusa::VirusARomLoader::loadFromMemory(zHuge.data(), zHuge.size(), "huge.zip", img) && !img.valid,
+          "Malformed ZIP with oversized compSize/uncompSz is cleanly rejected");
+    const auto zSpan = buildZipWithLocOff(0u, 0u, 0u, 0xFFFFu, 0xFFFFu);
+    check(!virusa::VirusARomLoader::loadFromMemory(zSpan.data(), zSpan.size(), "span.zip", img) && !img.valid,
+          "Malformed ZIP with oversized central directory extra/comment fields is cleanly rejected");
+}
+
 void testOfficialRom(const std::string& path) {
     virusa::VirusARomImage rom;
     const bool ok = virusa::VirusARomLoader::loadFromFile(path, rom);
@@ -75,6 +131,7 @@ void testOfficialRom(const std::string& path) {
 int main(int argc, char** argv) {
     std::cout << "=== OpenAM-VirusA ROM Decoder Tests ===\n";
     testSyntheticSmfDecoder();
+    testMalformedZipBounds();
 
     std::string romPath = (argc > 1) ? std::string(argv[1]) : virusa::VirusARomLoader::findDefaultRomPath();
     if (!romPath.empty()) {

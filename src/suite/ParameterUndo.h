@@ -34,9 +34,8 @@ public:
         if (!history_.empty() && history_[cursor_] == state)
             return;
 
-        const int64_t nowMs = juce::Time::getMillisecondCounterHiRes() > 0.0
-                                  ? static_cast<int64_t>(juce::Time::getMillisecondCounterHiRes())
-                                  : juce::Time::currentTimeMillis();
+        const double hiResMs = juce::Time::getMillisecondCounterHiRes();
+        const int64_t nowMs = (hiResMs > 0.0) ? static_cast<int64_t>(hiResMs) : juce::Time::currentTimeMillis();
 
         // Drop redo branch if we are in the middle of history
         if (cursor_ + 1 < history_.size())
@@ -45,6 +44,7 @@ public:
         const bool coalesce = groupTag.isNotEmpty()
                               && groupTag == lastGroupTag_
                               && cursor_ > 0
+                              && nowMs >= lastPushMs_
                               && (nowMs - lastPushMs_) <= kCoalesceWindowMs;
         if (coalesce) {
             history_[cursor_] = state;

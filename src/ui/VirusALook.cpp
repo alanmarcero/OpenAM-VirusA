@@ -72,6 +72,9 @@ VirusALook::VirusALook() {
     setColour(juce::ComboBox::backgroundColourId, juce::Colour(0xff181a20));
     setColour(juce::ComboBox::outlineColourId, juce::Colour(0xff343843));
     setColour(juce::ComboBox::textColourId, col::inkWhite);
+    setColour(juce::TooltipWindow::backgroundColourId, juce::Colour(0xff15171c));
+    setColour(juce::TooltipWindow::textColourId, col::inkWhite);
+    setColour(juce::TooltipWindow::outlineColourId, juce::Colour(0xff3b3f4c));
 }
 
 juce::Font VirusALook::fontCond(float sizePx, float tracking) const {
@@ -166,6 +169,8 @@ void VirusALook::drawPopupMenuItem(juce::Graphics& g, const juce::Rectangle<int>
 }
 
 void VirusALook::drawPowderCoatSteel(juce::Graphics& g, juce::Rectangle<float> bounds, int64_t seed) {
+    if (bounds.isEmpty())
+        return;
     juce::Graphics::ScopedSaveState ss(g);
     g.reduceClipRegion(bounds.toNearestInt());
 
@@ -208,6 +213,8 @@ void VirusALook::drawPowderCoatSteel(juce::Graphics& g, juce::Rectangle<float> b
 
 void VirusALook::drawWoodSurface(juce::Graphics& g, juce::Rectangle<float> bounds,
                                  bool horizontalGrain, int64_t seed, float cornerRadius) {
+    if (bounds.isEmpty())
+        return;
     juce::Graphics::ScopedSaveState ss(g);
     juce::Path clip;
     clip.addRoundedRectangle(bounds, cornerRadius);
@@ -802,6 +809,13 @@ void VirusALook::drawVirusLcd(juce::Graphics& g, juce::Rectangle<float> bezel,
     const float dotW = std::max(1.2f, dotPitchX - 0.55f);
     const float dotH = std::max(1.2f, dotPitchY - 0.55f);
 
+    juce::RectangleList<float> offDots;
+    juce::RectangleList<float> shadowDots;
+    juce::RectangleList<float> onDots;
+    offDots.ensureStorageAllocated(1280);
+    shadowDots.ensureStorageAllocated(512);
+    onDots.ensureStorageAllocated(512);
+
     for (int line = 0; line < 2; ++line) {
         const uint8_t* src = (line == 0) ? raw0 : raw1;
         const float ly = glass.getY() + padY + static_cast<float>(line) * (cellH + 4.0f);
@@ -815,17 +829,26 @@ void VirusALook::drawVirusLcd(juce::Graphics& g, juce::Rectangle<float> bezel,
                     const float px = lx + static_cast<float>(colIdx) * dotPitchX;
                     const bool on = ((bits >> (4 - colIdx)) & 1u) != 0;
                     if (!on) {
-                        g.setColour(juce::Colour(0xff355e04).withAlpha(displayOn ? 0.14f : 0.08f));
-                        g.fillRect(px, py, dotW, dotH);
+                        offDots.addWithoutMerging(juce::Rectangle<float>(px, py, dotW, dotH));
                         continue;
                     }
-                    g.setColour(juce::Colour(0xff1b3f04).withAlpha(0.28f));
-                    g.fillRect(px + 0.55f, py + 0.70f, dotW, dotH);
-                    g.setColour(col::lcdPixelOn);
-                    g.fillRect(px, py, dotW, dotH);
+                    shadowDots.addWithoutMerging(juce::Rectangle<float>(px + 0.55f, py + 0.70f, dotW, dotH));
+                    onDots.addWithoutMerging(juce::Rectangle<float>(px, py, dotW, dotH));
                 }
             }
         }
+    }
+    if (!offDots.isEmpty()) {
+        g.setColour(juce::Colour(0xff355e04).withAlpha(displayOn ? 0.14f : 0.08f));
+        g.fillRectList(offDots);
+    }
+    if (!shadowDots.isEmpty()) {
+        g.setColour(juce::Colour(0xff1b3f04).withAlpha(0.28f));
+        g.fillRectList(shadowDots);
+    }
+    if (!onDots.isEmpty()) {
+        g.setColour(col::lcdPixelOn);
+        g.fillRectList(onDots);
     }
 
     // Inner glass bezel AO shadow & subtle diagonal smoked-glass sheen.
