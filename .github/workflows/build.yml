@@ -1,0 +1,196 @@
+# Builds OpenAM-VirusA (Access Virus A Keyboard OS 2.80 Hardware Emulator) for:
+# - Windows: VST3, CLAP, Standalone .exe (.zip)
+# - macOS Universal (arm64;x86_64): VST3, AU, CLAP, Standalone .app (.zip + .pkg)
+# - Linux: VST3, LV2, CLAP, Standalone (.zip)
+name: build
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: Optional target release tag (e.g. v1.0.0)
+        default: ''
+
+permissions:
+  contents: write
+
+env:
+  LINUX_DEPS: >-
+    zip xvfb libasound2-dev libjack-jackd2-dev libx11-dev libxext-dev libxrandr-dev
+    libxinerama-dev libxcursor-dev libxcomposite-dev libxrender-dev libfreetype-dev
+    libfontconfig1-dev libgl1-mesa-dev
+
+jobs:
+  unit-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure & build pure C++17 ROM and hardware tests
+        run: cmake -B build-core -DCMAKE_BUILD_TYPE=Release -DOPENAMVIRUSA_BUILD_PLUGIN=OFF && cmake --build build-core --parallel 4
+      - name: Run ROM & hardware tests
+        run: ctest --test-dir build-core --output-on-failure
+
+  build:
+    needs: unit-tests
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            name: Windows
+          - os: macos-15
+            name: macOS-universal
+          - os: ubuntu-22.04
+            name: Linux
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux dependencies
+        if: runner.os == 'Linux'
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq $LINUX_DEPS
+
+      - name: Configure (macOS Universal)
+        if: runner.os == 'macOS'
+        shell: bash
+        run: cmake -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_ARCHITECTURES="arm64;x86_64"
+
+      - name: Configure (Windows / Linux)
+        if: runner.os != 'macOS'
+        shell: bash
+        run: cmake -B build -DCMAKE_BUILD_TYPE=Release
+
+      - name: Build VST3, AU, LV2, CLAP, Standalone & tests
+        shell: bash
+        run: cmake --build build --config Release --parallel 4
+
+      - name: Run CTest
+        shell: bash
+        run: |
+          if [ "${{ runner.os }}" = "Linux" ]; then
+            xvfb-run -a ctest --test-dir build -C Release --output-on-failure
+          else
+            ctest --test-dir build -C Release --output-on-failure
+          fi
+
+      - name: Validate VST3 with pluginval (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          for ($i = 1; $i -le 6; $i++) {
+            try { Invoke-WebRequest -Uri https://github.com/Tracktion/pluginval/releases/download/v1.0.4/pluginval_Windows.zip -OutFile pluginval.zip; Expand-Archive pluginval.zip -DestinationPath pluginval; break }
+            catch { if ($i -eq 6) { throw }; Start-Sleep -Seconds 10 }
+          }
+          $p = Start-Process -FilePath pluginval/pluginval.exe -ArgumentList '--strictness-level','5','--timeout-ms','600000','--output-dir','pluginval-log','--validate','"build/OpenAMVirusA_artefacts/Release/VST3/OpenAM-VirusA.vst3"' -Wait -PassThru -NoNewWindow
+          Get-ChildItem pluginval-log -ErrorAction SilentlyContinue | ForEach-Object { Get-Content $_.FullName | Select-Object -Last 60 }
+          if ($p.ExitCode -ne 0) { throw "pluginval failed ($($p.ExitCode))" }
+
+      - name: Validate AU, lipo & codesign (macOS)
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          a="build/OpenAMVirusA_artefacts/Release"
+          for b in "$a/VST3/OpenAM-VirusA.vst3" "$a/AU/OpenAM-VirusA.component" "$a/CLAP/OpenAM-VirusA.clap" "$a/Standalone/OpenAM-VirusA.app"; do
+            if [ -e "$b" ]; then
+              codesign --verify --deep --strict "$b"
+              lipo -info "$b/Contents/MacOS/OpenAM-VirusA"
+            fi
+          done
+          mkdir -p ~/Library/Audio/Plug-Ins/Components
+          cp -R "$a/AU/OpenAM-VirusA.component" ~/Library/Audio/Plug-Ins/Components/
+          killall -9 AudioComponentRegistrar || true
+          auval -v aumu VirA Amrc
+
+      - name: Validate VST3 with pluginval (Linux)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          curl -fsSL --retry 6 --retry-all-errors --retry-delay 10 -o pluginval.zip https://github.com/Tracktion/pluginval/releases/download/v1.0.4/pluginval_Linux.zip
+          unzip -q pluginval.zip
+          for i in 1 2 3; do
+            xvfb-run -a ./pluginval --strictness-level 5 --timeout-ms 600000 --validate "build/OpenAMVirusA_artefacts/Release/VST3/OpenAM-VirusA.vst3" && exit 0
+            echo "::warning::pluginval try $i did not pass"
+          done
+          exit 1
+
+      - name: Package (Windows .zip)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $v = (Get-Content VERSION -Raw).Trim()
+          $a = "build/OpenAMVirusA_artefacts/Release"
+          $o = "OpenAM-VirusA-v$v-Windows"
+          New-Item -ItemType Directory -Force $o | Out-Null
+          Copy-Item -Recurse "$a/VST3/OpenAM-VirusA.vst3" $o/
+          if (Test-Path "$a/CLAP/OpenAM-VirusA.clap") { Copy-Item -Recurse "$a/CLAP/OpenAM-VirusA.clap" $o/ }
+          Copy-Item "$a/Standalone/OpenAM-VirusA.exe" $o/
+          Copy-Item README.md, LICENSE, roms/README.md, fonts/OFL-*.txt $o/ -ErrorAction SilentlyContinue
+          Compress-Archive -Path "$o/*" -DestinationPath "$o.zip" -Force
+
+      - name: Package (macOS Universal .zip + .pkg)
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          v=$(tr -d ' \r\n' < VERSION)
+          a="build/OpenAMVirusA_artefacts/Release"
+          o="OpenAM-VirusA-v$v-macOS-universal"
+          mkdir -p "$o"
+          cp -R "$a/VST3/OpenAM-VirusA.vst3" "$a/AU/OpenAM-VirusA.component" "$a/Standalone/OpenAM-VirusA.app" "$o/"
+          if [ -e "$a/CLAP/OpenAM-VirusA.clap" ]; then cp -R "$a/CLAP/OpenAM-VirusA.clap" "$o/"; fi
+          for b in "$o"/*.vst3 "$o"/*.component "$o"/*.clap "$o"/*.app; do
+            if [ -e "$b" ]; then codesign --force --deep -s - "$b"; fi
+          done
+          cp README.md LICENSE fonts/OFL-*.txt "$o/"
+          cp roms/README.md "$o/ROM-LICENSE.md"
+          ditto -c -k --sequesterRsrc --keepParent "$o" "$o.zip"
+          bash packaging/macos/build_pkg.sh "$o" "$o.pkg" "$v"
+
+      - name: Package (Linux .zip)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          v=$(tr -d ' \r\n' < VERSION)
+          a="build/OpenAMVirusA_artefacts/Release"
+          o="OpenAM-VirusA-v$v-Linux"
+          mkdir -p "$o"
+          cp -R "$a/VST3/OpenAM-VirusA.vst3" "$a/LV2/OpenAM-VirusA.lv2" "$a/Standalone/OpenAM-VirusA" "$o/"
+          if [ -e "$a/CLAP/OpenAM-VirusA.clap" ]; then cp -R "$a/CLAP/OpenAM-VirusA.clap" "$o/"; fi
+          cp README.md LICENSE fonts/OFL-*.txt "$o/"
+          cp roms/README.md "$o/ROM-LICENSE.md"
+          (cd "$o" && zip -r -y "../$o.zip" .)
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: OpenAM-VirusA-${{ matrix.name }}
+          path: |
+            OpenAM-VirusA-*.zip
+            OpenAM-VirusA-*.pkg
+          retention-days: 7
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v') || inputs.release_tag != ''
+    needs: [unit-tests, build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.release_tag || github.ref_name }}
+        run: |
+          if gh release view "$TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+            gh release upload "$TAG" release-assets/* --clobber --repo "${{ github.repository }}"
+          else
+            gh release create "$TAG" release-assets/* \
+              --repo "${{ github.repository }}" \
+              --title "OpenAM-VirusA $TAG" \
+              --generate-notes
+          fi

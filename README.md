@@ -1,0 +1,50 @@
+# OpenAM-VirusA
+
+Hardware-emulated **Access Virus A Keyboard (OS 2.80)** synthesizer plugin and standalone app (**VST3 / AU / CLAP / LV2 / Standalone**) written in clean-room C++17 and JUCE 8.
+
+![OpenAM-VirusA Keyboard](docs/screenshots/preview.png)
+
+> *Unofficial hardware-emulated software recreation of the Access Virus A; not made, endorsed, or supported by Access Music / Kemper GmbH.*
+
+## What It Emulates
+
+- **Siemens `SAB 80C535-N` @ 12 MHz** — full 256-byte IRAM stack, `IRCON`, Timer 2 auto-reload, 8-channel ADC mux (all 31 digital pots + analog post-DAC `MASTER VOLUME`), 4×8 switch matrix (27 switches), 7×8 LED matrix (50 steady yellow LEDs), 4-bit `HD44780`/`LM16255` 2×16 LCD (including custom CGRAM glyphs), 31,250 baud MIDI UART, and 128 KB battery-backed SRAM across 4×32 KB banks.
+- **Motorola `DSP56303` @ 66 MHz** — 4K P / 2K X / 2K Y internal RAM plus unified 128K×24 external SRAM (`$020000..$03FFFF`), self-modifying P-RAM cache invalidation, Sine/companding ROMs, `HI08` host interface, 6-channel `ESSI0` TX (`OUT 1/2/3`) + 2-channel RX (`EXT IN`) at native **46,875 Hz** (`12 MHz / 256`), and Triple Timer 10-bit PWM driving live brightness on the **LFO 1 (`TCPR1`)** and **LFO 2 (`TCPR0`)** Rate LEDs.
+- **Genuine OS 2.80 (`v280g`) Firmware** — executes the unmodified 512 KB flash image (`CRC32=087cd808`, `SHA1=fe3310a165c208473822455c75ee5b2a6de34bc8`) with zero synthesis shortcuts: 12 voices, 16-part multitimbral, all **512 Single presets** (RAM Banks A/B initialized from ROM Banks C/D, booting onto `A000 Overture K`), **128 Multi presets**, and the **built-in Demo Song** (`DEMO` or `CTRL` + `EDIT` → `STORE`).
+- **Panoramic Access Virus A Keyboard UI (`1840 × 760`)** — 1997 Virus A control surface (charcoal folded steel, 7 plain rounded-rectangle crimson zones, 32 fluted knobs, 27 switches including light-grey `STORE`, 52 yellow dome LEDs with 3-tier optical bloom, recessed green-yellow `LM16255` LCD) combined with oiled mahogany end cheeks, horizontal Virus kb mahogany rail, recessed ribbed Fatar `PITCH`/`MOD` wheels, and a 49-key (`C2–C6`) playable keybed over crimson felt.
+- **Deep OS 2.80 Editor & Silicon Inspector** — collapsible drawers for menu-only OS 2.80 Page A/B/C parameters (`LFO 3`, Arpeggiator, Analog Boost, Vocoder, Delay Color, Ring Mod, Noise Color, Control Smooth, Bender Range, 16-Part Multi Mixer) and live dual-chip telemetry.
+- **Commercial Suite Features** — Patch Browser (search, categories, favorites, user banks, 267-byte `.syx` import/export preserving `Page A #0` and reserved bytes verbatim), A/B compare, Undo/Redo, Right-click/Alt-click parameter menu (`Lock Param` / `CC Assignment` / `Value`), MIDI Learn, Safety Limiter, Post-FX rack, and full NVRAM state persistence.
+
+## Screenshots
+
+| Active Performance (`lit.png`) | Deep OS 2.80 Editor (`deep_edit.png`) |
+| --- | --- |
+| ![Active performance state](docs/screenshots/lit.png) | ![Deep OS 2.80 Editor drawer](docs/screenshots/deep_edit.png) |
+
+![Silicon Hardware Inspector](docs/screenshots/silicon.png)
+
+## Plugin Identifiers
+
+- **Formats:** Windows (`VST3`, `CLAP`, `Standalone`), macOS Universal `arm64;x86_64` (`VST3`, `AU`, `CLAP`, `Standalone`, `.pkg`), Linux (`VST3`, `LV2`, `CLAP`, `Standalone`)
+- **AU Type / Subtype / Manufacturer:** `aumu VirA Amrc`
+- **CLAP / Bundle ID:** `com.alanmarcero.openamvirusa`
+
+## Building from Source
+
+```bash
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build --config Release --parallel 4
+ctest --test-dir build -C Release --output-on-failure
+```
+
+Optional CMake flags:
+- `-DOPENAMVIRUSA_JUCE_DIR=<path>` — use a local JUCE 8.0.9 checkout instead of `FetchContent`.
+- `-DOPENAM_CLAP_DIR=<path>` — use a local `clap-juce-extensions` checkout.
+- `-DOPENAM_VIRUSA_EMBED_ROM_PATH=<path>` — embed a custom 512 KB Virus A ROM image.
+- `-DOPENAM_VIRUSA_TRADEMARK_FREE=ON` — replace `VIRUS` / `access` faceplate silkscreen marks with `OpenAM-VirusA`.
+
+## Firmware ROM & Licensing
+
+- All original source code in this repository is licensed under **MPL-2.0** (see [`LICENSE`](LICENSE)).
+- Bundled static fonts in [`fonts/`](fonts/) are licensed under the **SIL Open Font License 1.1** (`OFL-*.txt`).
+- The unmodified Access Virus A OS 2.80 MIDI update files in [`roms/`](roms/) (`First_A_28.mid` and `second_A_28.mid`) are **excluded** from the MPL-2.0 license and remain `© 2001 by ACCESS MUSIC GMBH` with all rights reserved. See [`roms/README.md`](roms/README.md) for details. Custom `.zip` / `.mid` / `.bin` Virus A OS 2.80 images can also be loaded at runtime via `ROM` or drag-and-drop.
