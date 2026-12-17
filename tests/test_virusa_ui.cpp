@@ -3,6 +3,7 @@
 #include "PluginEditor.h"
 #include "PluginProcessor.h"
 #include "VirusAParams.h"
+#include "VirusAPresets.h"
 
 #include <algorithm>
 #include <cmath>
@@ -709,6 +710,74 @@ int main() {
         (void)tmpRoot.deleteRecursively();
     }
 
+    // Bundled Alan M preset banks: 128/128 valid 267-byte Single dumps, ordering, and read-only guards.
+    {
+        auto verifyBundledSyx = [](const char* data, int size, uint8_t expectedBank) {
+            if (data == nullptr || size != 128 * 267)
+                return false;
+            const auto* bytes = reinterpret_cast<const uint8_t*>(data);
+            for (int slot = 0; slot < 128; ++slot) {
+                uint8_t bank = 0;
+                uint8_t prog = 0;
+                uint8_t patch[256]{};
+                if (!virusa::params::parseSingleDumpSysex(bytes + static_cast<size_t>(slot) * 267u,
+                                                          267u, bank, prog, patch)) {
+                    return false;
+                }
+                if (bank != expectedBank || prog != static_cast<uint8_t>(slot) || patch[0] != 2u)
+                    return false;
+            }
+            return true;
+        };
+        check(verifyBundledSyx(virusapresets::Alan_M_VirusA_Bank_A_AllStars_syx,
+                               virusapresets::Alan_M_VirusA_Bank_A_AllStars_syxSize, 1u),
+              "Bundled Alan M: All-Stars .syx parses 128/128 valid 267-byte Single dumps (bank=1, A[0]=2)");
+        check(verifyBundledSyx(virusapresets::Alan_M_VirusA_Bank_B_Moog_TI_syx,
+                               virusapresets::Alan_M_VirusA_Bank_B_Moog_TI_syxSize, 2u),
+              "Bundled Alan M: Moog + TI .syx parses 128/128 valid 267-byte Single dumps (bank=2, A[0]=2)");
+
+        const auto tmpDb = juce::File::getSpecialLocation(juce::File::tempDirectory)
+                               .getChildFile("openam_virusa_presets_db_" +
+                                             juce::String(juce::Random::getSystemRandom().nextInt64()) + ".json");
+        proc->patchManager().setDatabaseFile(tmpDb);
+        proc->rebuildPatchManagerBanks();
+        proc->rebuildPatchManagerBanks();
+        const auto& banks = proc->patchManager().banks();
+        const bool headerOk = banks.size() >= 2 &&
+                              banks[0].id == "alan_m_all_stars" && banks[0].name == "Alan M: All-Stars" &&
+                              banks[0].kind == suite::BankKind::Factory && banks[0].readOnly &&
+                              banks[0].patches.size() == 128u &&
+                              banks[0].patches[0].sourceFile == juce::File() && banks[0].patches[0].readOnly &&
+                              banks[0].patches[0].name == "BA Air4Lfe" && banks[0].patches[0].nativeCategory == "Bass" &&
+                              banks[1].id == "alan_m_moog_ti" && banks[1].name == "Alan M: Moog + TI" &&
+                              banks[1].kind == suite::BankKind::Factory && banks[1].readOnly &&
+                              banks[1].patches.size() == 128u &&
+                              banks[1].patches[0].sourceFile == juce::File() && banks[1].patches[0].readOnly &&
+                              banks[1].patches[0].name == "BA AlwsMog" && banks[1].patches[0].nativeCategory == "Bass";
+        const bool orderOk = !proc->getUiSnapshot().booted ||
+                             (banks.size() >= 7 && banks[2].id == "ram_a" && banks[3].id == "ram_b" &&
+                              banks[4].id == "rom_c" && banks[5].id == "rom_d" && banks[6].id == "multi");
+        check(headerOk && orderOk,
+              "Bundled Alan M banks appear first as read-only 128-patch banks and survive rebuildPatchManagerBanks");
+
+        auto rejectsMutations = [&proc](const char* id) {
+            return !proc->saveCurrentPatchToUserBank("X", id, "Bass") &&
+                   !proc->renameUserPatchBank(id, "Renamed") &&
+                   !proc->duplicateUserPatchBank(id) &&
+                   !proc->deleteUserPatchBank(id);
+        };
+        suite::PatchRecord badSlotLo;
+        badSlotLo.bankId = "alan_m_all_stars";
+        badSlotLo.bankIndex = -2;
+        badSlotLo.slotIndex = -1;
+        suite::PatchRecord badSlotHi = badSlotLo;
+        badSlotHi.slotIndex = 128;
+        check(rejectsMutations("alan_m_all_stars") && rejectsMutations("alan_m_moog_ti") &&
+                  !proc->loadPatchRecord(badSlotLo) && !proc->loadPatchRecord(badSlotHi),
+              "Bundled Alan M banks reject user-bank mutations and out-of-range slot loads");
+        (void)tmpDb.deleteFile();
+    }
+
     // 13. Snapshot ROM CRC32, ExtendedSettingsDialog scroll/zero-latency sync, and NaN host BPM guard.
     {
         const auto snap = proc->getUiSnapshot();
@@ -947,6 +1016,53 @@ int main() {
             }
             check(outOff.empty() && sawDump,
                   "midiOutEnabled suppresses outgoing MIDI when false and forwards 267-byte SysEx dump when true");
+
+            // Bundled bank load writes raw 267-byte Single dump to edit buffer (bank=0) without mutating RAM A/B.
+            {
+                const auto tmpDb = juce::File::getSpecialLocation(juce::File::tempDirectory)
+                                       .getChildFile("openam_virusa_rt_presets_db_" +
+                                                     juce::String(juce::Random::getSystemRandom().nextInt64()) + ".json");
+                rtProc->patchManager().setDatabaseFile(tmpDb);
+                const bool bootOk = std::memcmp(rtProc->getUiSnapshot().editBuffer + 240, "Overture K", 10) == 0;
+                auto bankHashes = [&rtProc](const char* id) {
+                    std::vector<uint64_t> out;
+                    for (const auto& b : rtProc->patchManager().banks()) {
+                        if (b.id != id)
+                            continue;
+                        out.reserve(b.patches.size());
+                        for (const auto& p : b.patches)
+                            out.push_back(p.contentHash);
+                    }
+                    return out;
+                };
+                const auto ramABefore = bankHashes("ram_a");
+                const auto ramBBefore = bankHashes("ram_b");
+                auto loadUri = [&](const char* uri) {
+                    const auto* rec = rtProc->patchManager().findByUri(uri);
+                    if (rec == nullptr || !rtProc->loadPatchRecord(*rec))
+                        return false;
+                    runMs(200);
+                    return !rtProc->isPatchDirty();
+                };
+                const bool okA9 = loadUri("alan_m_all_stars::9");
+                const auto snapA9 = rtProc->getUiSnapshot();
+                const bool okA127 = loadUri("alan_m_all_stars::127");
+                const auto snapA127 = rtProc->getUiSnapshot();
+                const bool okB0 = loadUri("alan_m_moog_ti::0");
+                const auto snapB0 = rtProc->getUiSnapshot();
+                rtProc->rebuildPatchManagerBanks();
+                const bool ramUnchanged = (ramABefore.size() == 128u && ramBBefore.size() == 128u &&
+                                           bankHashes("ram_a") == ramABefore && bankHashes("ram_b") == ramBBefore);
+                check(bootOk && okA9 && snapA9.editBuffer[29] == 65u &&
+                          std::memcmp(snapA9.editBuffer + 240, "BA Trouse ", 10) == 0 &&
+                          okA127 && snapA127.editBuffer[188] == 127u &&
+                          std::memcmp(snapA127.editBuffer + 240, "PL JP08 64", 10) == 0 &&
+                          okB0 && snapB0.editBuffer[188] == 64u &&
+                          std::memcmp(snapB0.editBuffer + 240, "BA AlwsMog", 10) == 0 &&
+                          ramUnchanged,
+                      "loadPatchRecord loads bundled Single dumps into edit buffer preserving A[29]/B[60] and RAM A/B");
+                (void)tmpDb.deleteFile();
+            }
 
             // nrpnEnabled blocks 11-byte Virus param SysEx without blocking Page A CCs (6/38/98/99).
             {

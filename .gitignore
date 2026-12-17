@@ -14,4 +14,6 @@ CMakeUserPresets.json
 dist/
 OpenAM-VirusA-v*/
 *.syx
+!presets/Alan_M_VirusA_Bank_A_AllStars.syx
+!presets/Alan_M_VirusA_Bank_B_Moog_TI.syx
 !tests/fixtures/*
