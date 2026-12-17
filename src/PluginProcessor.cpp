@@ -213,8 +213,10 @@ void OpenVirusAProcessor::prepareToPlay(double sampleRate, int samplesPerBlock) 
     auxScratchR3_.assign(cap, 0.0f);
 
     safetyLimiter_.prepare(hostSampleRate_);
+    applyMasterVolumeFromSettings();
     postFx_.prepare(hostSampleRate_);
-    setLatencySamples(safetyLimiter_.latencySamples());
+    const auto prepMode = suite::SafetyLimiter::effectiveMode(extSettings_.rt.limiterMode, extSettings_.rt.zeroLatencyMode);
+    setLatencySamples(suite::SafetyLimiter::latencyForMode(prepMode));
 
     std::lock_guard<std::mutex> lk(boardMutex_);
     board_.setHostSampleRate(hostSampleRate_);
@@ -1356,6 +1358,10 @@ void OpenVirusAProcessor::setStateInformation(const void* data, int sizeInBytes)
         }
         applyMasterVolumeFromSettings();
         rtSettings_.publish(extSettings_.rt);
+        {
+            std::lock_guard<std::mutex> lk(boardMutex_);
+            board_.setTurboMidi(extSettings_.rt.turboMidi);
+        }
 
         if (auto* abXml = xml->getChildByName("OpenAMAbCompare"))
             abSlots_.fromXml(abXml);
@@ -1407,6 +1413,9 @@ void OpenVirusAProcessor::setStateInformation(const void* data, int sizeInBytes)
         suppressApvtsPush_.store(false, std::memory_order_release);
     }
 
+    const auto restoredMode = suite::SafetyLimiter::effectiveMode(extSettings_.rt.limiterMode, extSettings_.rt.zeroLatencyMode);
+    setLatencySamples(suite::SafetyLimiter::latencyForMode(restoredMode));
+
     // Must run OUTSIDE suppressMarkingDirty() scope per LastSessionState contract.
     lastSession_.onExternalStateRestored();
     rebuildPatchManagerBanks();
@@ -1414,7 +1423,7 @@ void OpenVirusAProcessor::setStateInformation(const void* data, int sizeInBytes)
 
 void OpenVirusAProcessor::applyMasterVolumeFromSettings() {
     safetyLimiter_.setMasterVolumeDb(extSettings_.rt.masterVolumeDb);
-    safetyLimiter_.setMode(static_cast<suite::SafetyLimiter::Mode>(extSettings_.rt.limiterMode));
+    safetyLimiter_.setMode(suite::SafetyLimiter::effectiveMode(extSettings_.rt.limiterMode, extSettings_.rt.zeroLatencyMode));
     safetyLimiter_.setCeilingDb(extSettings_.rt.limiterCeilingDb);
 }
 
@@ -1426,7 +1435,8 @@ void OpenVirusAProcessor::applyExtendedSettings(const suite::ExtendedSettings& n
         std::lock_guard<std::mutex> lk(boardMutex_);
         board_.setTurboMidi(extSettings_.rt.turboMidi);
     }
-    setLatencySamples(safetyLimiter_.latencySamples());
+    const auto mode = suite::SafetyLimiter::effectiveMode(extSettings_.rt.limiterMode, extSettings_.rt.zeroLatencyMode);
+    setLatencySamples(suite::SafetyLimiter::latencyForMode(mode));
 }
 
 suite::HardwareRomInfo OpenVirusAProcessor::buildHardwareRomInfo() const {
