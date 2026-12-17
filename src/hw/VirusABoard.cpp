@@ -24,6 +24,10 @@ inline int32_t floatToInt24(float s) {
     return static_cast<int32_t>(clamped * 8388607.0f);
 }
 
+inline float flushDenormal(float x) noexcept {
+    return (std::abs(x) < 1e-24f) ? 0.0f : x;
+}
+
 } // namespace
 
 std::string VirusABoard::LcdState::line(int row) const {
@@ -41,6 +45,7 @@ VirusABoard::VirusABoard()
       nvram(kNvramSize, 0xFF) {
     pots_.fill(128);
     wireCallbacks();
+    setHostSampleRate(hostSampleRate_);
     reset(false);
 }
 
@@ -261,12 +266,33 @@ void VirusABoard::reset(bool preserveNvram) {
     resamplePhase_ = 0.0;
     mcuFracRem_ = 0;
     std::memset(hist_, 0, sizeof(hist_));
+    std::memset(reconState_, 0, sizeof(reconState_));
     booted_ = false;
 }
 
 void VirusABoard::setHostSampleRate(double sampleRate) {
-    hostSampleRate_ = (sampleRate > 8000.0) ? sampleRate : 48000.0;
+    hostSampleRate_ = (sampleRate > 8000.0 && std::isfinite(sampleRate)) ? sampleRate : 48000.0;
     resampleStep_ = kNativeSampleRate / hostSampleRate_;
+    unityRate_ = (std::abs(hostSampleRate_ - kNativeSampleRate) <= 1.0);
+    reconEnabled_ = (hostSampleRate_ < kNativeSampleRate - 1.0);
+    std::memset(reconState_, 0, sizeof(reconState_));
+    if (reconEnabled_) {
+        constexpr double kPi = 3.14159265358979323846;
+        constexpr double kQ[2] = { 0.5411961001461970, 1.3065629648763766 }; // 4th-order Butterworth
+        const double fc = std::clamp(0.45 * hostSampleRate_, 1000.0, 0.48 * kNativeSampleRate);
+        const double w0 = 2.0 * kPi * fc / kNativeSampleRate;
+        const double cw = std::cos(w0);
+        const double sw = std::sin(w0);
+        for (int s = 0; s < 2; ++s) {
+            const double alpha = sw / (2.0 * kQ[s]);
+            const double invA0 = 1.0 / (1.0 + alpha);
+            reconCoeff_[s].b0 = static_cast<float>(0.5 * (1.0 - cw) * invA0);
+            reconCoeff_[s].b1 = static_cast<float>((1.0 - cw) * invA0);
+            reconCoeff_[s].b2 = reconCoeff_[s].b0;
+            reconCoeff_[s].a1 = static_cast<float>(-2.0 * cw * invA0);
+            reconCoeff_[s].a2 = static_cast<float>((1.0 - alpha) * invA0);
+        }
+    }
 }
 
 void VirusABoard::setPotRaw(int potIdx, uint8_t value0to255) {
@@ -397,9 +423,43 @@ void VirusABoard::renderHostBlock(float* out1L, float* out1R,
                                   float* out3L, float* out3R,
                                   const float* extInL, const float* extInR,
                                   int numSamples) {
-    if (!rom.valid || numSamples <= 0)
+    if (numSamples <= 0)
         return;
+    if (!rom.valid) {
+        const size_t bytes = static_cast<size_t>(numSamples) * sizeof(float);
+        if (out1L) std::memset(out1L, 0, bytes);
+        if (out1R) std::memset(out1R, 0, bytes);
+        if (out2L) std::memset(out2L, 0, bytes);
+        if (out2R) std::memset(out2R, 0, bytes);
+        if (out3L) std::memset(out3L, 0, bytes);
+        if (out3R) std::memset(out3R, 0, bytes);
+        return;
+    }
 
+    if (unityRate_) {
+        for (int i = 0; i < numSamples; ++i) {
+            const int32_t inL = extInL ? floatToInt24(extInL[i]) : 0;
+            const int32_t inR = extInR ? floatToInt24(extInR[i]) : 0;
+            float frame[6]{};
+            stepOneNativeFrame(inL, inR, frame);
+            for (int c = 0; c < 6; ++c) {
+                const float v = flushDenormal(frame[c]);
+                hist_[c][0] = hist_[c][1];
+                hist_[c][1] = hist_[c][2];
+                hist_[c][2] = hist_[c][3];
+                hist_[c][3] = v;
+            }
+            if (out1L) out1L[i] = hist_[0][3];
+            if (out1R) out1R[i] = hist_[1][3];
+            if (out2L) out2L[i] = hist_[2][3];
+            if (out2R) out2R[i] = hist_[3][3];
+            if (out3L) out3L[i] = hist_[4][3];
+            if (out3R) out3R[i] = hist_[5][3];
+        }
+        return;
+    }
+
+    const bool doRecon = reconEnabled_;
     for (int i = 0; i < numSamples; ++i) {
         const int32_t inL = extInL ? floatToInt24(extInL[i]) : 0;
         const int32_t inR = extInR ? floatToInt24(extInR[i]) : 0;
@@ -410,22 +470,31 @@ void VirusABoard::renderHostBlock(float* out1L, float* out1R,
             float frame[6]{};
             stepOneNativeFrame(inL, inR, frame);
             for (int c = 0; c < 6; ++c) {
+                float v = frame[c];
+                if (doRecon) {
+                    for (int s = 0; s < 2; ++s) {
+                        const auto& cf = reconCoeff_[s];
+                        auto& st = reconState_[c][s];
+                        const float y = cf.b0 * v + st.z1;
+                        st.z1 = flushDenormal(cf.b1 * v - cf.a1 * y + st.z2);
+                        st.z2 = flushDenormal(cf.b2 * v - cf.a2 * y);
+                        v = y;
+                    }
+                }
                 hist_[c][0] = hist_[c][1];
                 hist_[c][1] = hist_[c][2];
                 hist_[c][2] = hist_[c][3];
-                hist_[c][3] = frame[c];
+                hist_[c][3] = flushDenormal(v);
             }
         }
 
         const float frac = static_cast<float>(resamplePhase_);
-        const float o1L = catmullRom(hist_[0][0], hist_[0][1], hist_[0][2], hist_[0][3], frac);
-        const float o1R = catmullRom(hist_[1][0], hist_[1][1], hist_[1][2], hist_[1][3], frac);
-        if (out1L) out1L[i] = o1L;
-        if (out1R) out1R[i] = o1R;
-        if (out2L) out2L[i] = catmullRom(hist_[2][0], hist_[2][1], hist_[2][2], hist_[2][3], frac);
-        if (out2R) out2R[i] = catmullRom(hist_[3][0], hist_[3][1], hist_[3][2], hist_[3][3], frac);
-        if (out3L) out3L[i] = catmullRom(hist_[4][0], hist_[4][1], hist_[4][2], hist_[4][3], frac);
-        if (out3R) out3R[i] = catmullRom(hist_[5][0], hist_[5][1], hist_[5][2], hist_[5][3], frac);
+        if (out1L) out1L[i] = flushDenormal(catmullRom(hist_[0][0], hist_[0][1], hist_[0][2], hist_[0][3], frac));
+        if (out1R) out1R[i] = flushDenormal(catmullRom(hist_[1][0], hist_[1][1], hist_[1][2], hist_[1][3], frac));
+        if (out2L) out2L[i] = flushDenormal(catmullRom(hist_[2][0], hist_[2][1], hist_[2][2], hist_[2][3], frac));
+        if (out2R) out2R[i] = flushDenormal(catmullRom(hist_[3][0], hist_[3][1], hist_[3][2], hist_[3][3], frac));
+        if (out3L) out3L[i] = flushDenormal(catmullRom(hist_[4][0], hist_[4][1], hist_[4][2], hist_[4][3], frac));
+        if (out3R) out3R[i] = flushDenormal(catmullRom(hist_[5][0], hist_[5][1], hist_[5][2], hist_[5][3], frac));
     }
 }
 

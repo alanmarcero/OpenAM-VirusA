@@ -210,6 +210,10 @@ void Dsp56303::writeP(uint32_t addr, uint32_t val) {
         pInt[addr] = val;
         pCacheInt[addr].kind = DecKind::Uncompiled;
         pCacheInt[addr].handler = compileHandler;
+        if (addr > 0 && pCacheInt[addr - 1u].kind != DecKind::Uncompiled) {
+            pCacheInt[addr - 1u].kind = DecKind::Uncompiled;
+            pCacheInt[addr - 1u].handler = compileHandler;
+        }
         return;
     }
     if (addr >= kExtBase && addr < kExtBase + kExtSize) {
@@ -217,6 +221,10 @@ void Dsp56303::writeP(uint32_t addr, uint32_t val) {
         extRam[idx] = val;
         pCacheExt[idx].kind = DecKind::Uncompiled;
         pCacheExt[idx].handler = compileHandler;
+        if (idx > 0 && pCacheExt[idx - 1u].kind != DecKind::Uncompiled) {
+            pCacheExt[idx - 1u].kind = DecKind::Uncompiled;
+            pCacheExt[idx - 1u].handler = compileHandler;
+        }
     }
 }
 
@@ -704,7 +712,7 @@ void Dsp56303::writePeriph(uint32_t addr, uint32_t val) {
 // -----------------------------------------------------------------------------
 uint32_t Dsp56303::readAccLimited(int64_t acc) {
     if (sr & SR_S1)
-        acc = signExt56(acc << 1);
+        acc <<= 1;
     if ((sr & SR_S1) == 0 && (sr & SR_S0))
         acc >>= 1;
     const int64_t ext = acc >> 47;
@@ -723,8 +731,8 @@ uint32_t Dsp56303::readReg(uint8_t idx) {
         case REG_Y1: return y1;
         case REG_A0: return static_cast<uint32_t>(a & kMask24);
         case REG_B0: return static_cast<uint32_t>(b & kMask24);
-        case REG_A2: return static_cast<uint32_t>((a >> 48) & 0xFFu);
-        case REG_B2: return static_cast<uint32_t>((b >> 48) & 0xFFu);
+        case REG_A2: return static_cast<uint32_t>(static_cast<int32_t>(a >> 48)) & kMask24;
+        case REG_B2: return static_cast<uint32_t>(static_cast<int32_t>(b >> 48)) & kMask24;
         case REG_A1: return static_cast<uint32_t>((a >> 24) & kMask24);
         case REG_B1: return static_cast<uint32_t>((b >> 24) & kMask24);
         case REG_A:  return readAccLimited(a);
@@ -1265,10 +1273,12 @@ void Dsp56303::execParallel(uint32_t op, uint8_t moveType) {
                 const uint32_t vx = readX(addr);
                 const uint32_t vy = readY(addr);
                 switch (lreg) {
-                    case 0: case 4: a = signExt56((int64_t(signExt24(vx)) << 24) | int64_t(vy)); moveWroteA = true; break;
-                    case 1: case 5: b = signExt56((int64_t(signExt24(vx)) << 24) | int64_t(vy)); moveWroteB = true; break;
+                    case 0: a = signExt56((a & 0x00FF000000000000LL) | (int64_t(vx) << 24) | int64_t(vy)); moveWroteA = true; break;
+                    case 1: b = signExt56((b & 0x00FF000000000000LL) | (int64_t(vx) << 24) | int64_t(vy)); moveWroteB = true; break;
                     case 2: x1 = vx; x0 = vy; break;
                     case 3: y1 = vx; y0 = vy; break;
+                    case 4: a = signExt56((int64_t(signExt24(vx)) << 24) | int64_t(vy)); moveWroteA = true; break;
+                    case 5: b = signExt56((int64_t(signExt24(vx)) << 24) | int64_t(vy)); moveWroteB = true; break;
                     case 6: writeReg(REG_A, vx); writeReg(REG_B, vy); moveWroteA = moveWroteB = true; break;
                     case 7: writeReg(REG_B, vx); writeReg(REG_A, vy); moveWroteA = moveWroteB = true; break;
                 }
@@ -2643,15 +2653,20 @@ const Dsp56303::DecodedOp& Dsp56303::getDecoded(uint32_t addr) {
     addr &= kMask24;
     if (addr < kIntPSize) {
         DecodedOp& slot = pCacheInt[addr];
-        if (slot.kind == DecKind::Uncompiled)
+        if (slot.kind == DecKind::Uncompiled) {
             decodeWord(pInt[addr] & kMask24, slot);
+            slot.handler = compileHandler;
+        }
         return slot;
     }
     if (addr >= kExtBase && addr < kExtBase + kExtSize) {
         const uint32_t idx = addr - kExtBase;
         DecodedOp& slot = pCacheExt[idx];
-        if (slot.kind == DecKind::Uncompiled)
+        if (slot.kind == DecKind::Uncompiled) {
             decodeWord(extRam[idx] & kMask24, slot);
+            slot.handler = compileHandler;
+            extCodePage[idx >> 8] = 1;
+        }
         return slot;
     }
     static const DecodedOp kNop{ nullptr, 0, DecKind::Nop, AluKind::Nop, 0, 0, 0, 0, 0, 0 };
@@ -2942,10 +2957,12 @@ void Dsp56303::execDecoded(const DecodedOp& dec) {
                 const uint32_t vx = fastReadX(addr);
                 const uint32_t vy = fastReadY(addr);
                 switch (dec.a) {
-                    case 0: case 4: a = signExt56((int64_t(signExt24(vx)) << 24) | int64_t(vy)); mA = true; break;
-                    case 1: case 5: b = signExt56((int64_t(signExt24(vx)) << 24) | int64_t(vy)); mB = true; break;
+                    case 0: a = signExt56((a & 0x00FF000000000000LL) | (int64_t(vx) << 24) | int64_t(vy)); mA = true; break;
+                    case 1: b = signExt56((b & 0x00FF000000000000LL) | (int64_t(vx) << 24) | int64_t(vy)); mB = true; break;
                     case 2: x1 = vx; x0 = vy; break;
                     case 3: y1 = vx; y0 = vy; break;
+                    case 4: a = signExt56((int64_t(signExt24(vx)) << 24) | int64_t(vy)); mA = true; break;
+                    case 5: b = signExt56((int64_t(signExt24(vx)) << 24) | int64_t(vy)); mB = true; break;
                     case 6: a = int64_t(signExt24(vx)) << 24; b = int64_t(signExt24(vy)) << 24; mA = mB = true; break;
                     case 7: b = int64_t(signExt24(vx)) << 24; a = int64_t(signExt24(vy)) << 24; mA = mB = true; break;
                 }
@@ -3308,6 +3325,10 @@ int Dsp56303::runInstructions(int maxInsns) {
                 cExt[idx].kind = DecKind::Uncompiled;
                 cExt[idx].handler = compileHandler;
             }
+            if (idx > 0 && extPageP[(idx - 1u) >> 8] && cExt[idx - 1u].kind != DecKind::Uncompiled) {
+                cExt[idx - 1u].kind = DecKind::Uncompiled;
+                cExt[idx - 1u].handler = compileHandler;
+            }
             return;
         }
         if (addr >= 0xFFFF80u) wrPeriphSlow(addr, val);
@@ -3335,6 +3356,10 @@ int Dsp56303::runInstructions(int maxInsns) {
             if (extPageP[idx >> 8] && cExt[idx].kind != DecKind::Uncompiled) {
                 cExt[idx].kind = DecKind::Uncompiled;
                 cExt[idx].handler = compileHandler;
+            }
+            if (idx > 0 && extPageP[(idx - 1u) >> 8] && cExt[idx - 1u].kind != DecKind::Uncompiled) {
+                cExt[idx - 1u].kind = DecKind::Uncompiled;
+                cExt[idx - 1u].handler = compileHandler;
             }
             return;
         }
@@ -3394,7 +3419,7 @@ int Dsp56303::runInstructions(int maxInsns) {
     };
     auto limAcc = [&](int64_t acc) V56_INL -> uint32_t {
         if ((rSr & (SR_S0 | SR_S1)) != 0) {
-            if (rSr & SR_S1) acc = signExt56(acc << 1);
+            if (rSr & SR_S1) acc <<= 1;
             if ((rSr & SR_S1) == 0) acc >>= 1;
         }
         const int64_t ext = acc >> 47;

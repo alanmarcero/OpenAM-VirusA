@@ -86,6 +86,7 @@ public:
     // AudioProcessor overrides
     void prepareToPlay(double sampleRate, int samplesPerBlock) override;
     void releaseResources() override {}
+    void reset() override;
     bool isBusesLayoutSupported(const BusesLayout& layouts) const override;
     void processBlock(juce::AudioBuffer<float>&, juce::MidiBuffer&) override;
 
@@ -234,6 +235,7 @@ private:
     void syncBoardToApvtsMessageThread(bool forcePull = false);
     void trackMidiEventLocked(const uint8_t* bytes, int len, juce::MidiBuffer& midiOut);
     void applyMidiResetAllControllersLocked();
+    void releaseTrackedNotesLocked();
     void applyPanicLocked(juce::MidiBuffer& midiOut);
     void publishSnapshotLocked();
     void setToastLocked(const juce::String& msg);
@@ -300,6 +302,8 @@ private:
 
     uint64_t heldLo_ = 0;
     uint64_t heldHi_ = 0;
+    std::array<uint64_t, 16> activeNotesChLo_{};
+    std::array<uint64_t, 16> activeNotesChHi_{};
     float pitchBend_ = 0.0f;
     float modWheel_ = 0.0f;
     float peak1L_ = 0.0f;

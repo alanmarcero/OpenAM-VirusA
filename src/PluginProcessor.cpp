@@ -3,17 +3,6 @@
 #include "PluginProcessor.h"
 #include "PluginEditor.h"
 
-#if defined(OPENAM_VIRUSA_EMBED_ROM_BIN) && OPENAM_VIRUSA_EMBED_ROM_BIN
-    virusa::VirusARomImage binImg;
-    if (virusa::VirusARomLoader::loadFromMemory(
-            reinterpret_cast<const uint8_t*>(virusaroms::virus_a_embed_bin),
-            static_cast<size_t>(virusaroms::virus_a_embed_binSize),
-            "Embedded Virus A ROM",
-            binImg) && binImg.valid) {
-        loadedRomPath_ = "<embedded:custom>";
-        return installRomImage(binImg, "OS 2.80 (Embedded)", false);
-    }
-#endif
 #if defined(OPENAM_VIRUSA_BUNDLED_ROM) && OPENAM_VIRUSA_BUNDLED_ROM
  #include "VirusARoms.h"
 #endif
@@ -210,8 +199,8 @@ OpenVirusAProcessor::OpenVirusAProcessor()
 }
 
 OpenVirusAProcessor::~OpenVirusAProcessor() {
-    lastSession_.shutdown();
     stopTimer();
+    lastSession_.shutdown();
 }
 
 void OpenVirusAProcessor::prepareToPlay(double sampleRate, int samplesPerBlock) {
@@ -229,6 +218,22 @@ void OpenVirusAProcessor::prepareToPlay(double sampleRate, int samplesPerBlock) 
 
     std::lock_guard<std::mutex> lk(boardMutex_);
     board_.setHostSampleRate(hostSampleRate_);
+    midiOutFramer_.reset();
+    publishSnapshotLocked();
+}
+
+void OpenVirusAProcessor::reset() {
+    safetyLimiter_.reset();
+    postFx_.prepare(hostSampleRate_);
+    std::lock_guard<std::mutex> lk(boardMutex_);
+    releaseTrackedNotesLocked();
+    for (uint8_t ch = 0; ch < 16; ++ch) {
+        const uint8_t cc64[3]  = { static_cast<uint8_t>(0xB0 | ch), 64, 0 };
+        const uint8_t cc123[3] = { static_cast<uint8_t>(0xB0 | ch), 123, 0 };
+        board_.pushMidiMessage(cc64, 3);
+        board_.pushMidiMessage(cc123, 3);
+    }
+    keyboardState.reset();
     midiOutFramer_.reset();
     publishSnapshotLocked();
 }
@@ -254,7 +259,6 @@ void OpenVirusAProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::M
     juce::ScopedNoDenormals noDenormals;
     const int numSamples = buffer.getNumSamples();
     const int totalCh = buffer.getNumChannels();
-    buffer.clear();
 
     if (numSamples <= 0) {
         midiMessages.clear();
@@ -264,7 +268,8 @@ void OpenVirusAProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::M
     const auto rt = rtSettings_.copyLatest();
     std::unique_lock<std::mutex> lk(boardMutex_, std::try_to_lock);
     if (!lk.owns_lock()) {
-        // Always clear MIDI even on try_to_lock miss so hosts never echo stale events.
+        // Always clear audio/MIDI on try_to_lock miss so hosts never echo stale data.
+        buffer.clear();
         midiMessages.clear();
         return;
     }
@@ -429,6 +434,14 @@ void OpenVirusAProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::M
             }
             offset += chunk;
         }
+        // Clear any host buffer channels not driven by active output buses (after reading EXT IN).
+        for (int ch = 0; ch < totalCh; ++ch) {
+            if (ch != out1LIdx && ch != out1RIdx && ch != out2LIdx &&
+                ch != out2RIdx && ch != out3LIdx && ch != out3RIdx)
+                buffer.clear(ch, 0, numSamples);
+        }
+    } else {
+        buffer.clear();
     }
 
     board_.setMidiOutCallback(nullptr);
@@ -654,8 +667,10 @@ void OpenVirusAProcessor::trackMidiEventLocked(const uint8_t* bytes, int len, ju
     if (bytes == nullptr || len < 2)
         return;
     const uint8_t status = bytes[0] & 0xF0u;
+    const uint8_t ch = bytes[0] & 0x0Fu;
     if (status == 0x90 && len >= 3 && (bytes[2] & 0x7Fu) > 0) {
         const uint8_t note = bytes[1] & 0x7Fu;
+        setParamBit(activeNotesChLo_[ch], activeNotesChHi_[ch], note);
         setParamBit(heldLo_, heldHi_, note);
         heldNotesLo.store(heldLo_, std::memory_order_relaxed);
         heldNotesHi.store(heldHi_, std::memory_order_relaxed);
@@ -663,6 +678,8 @@ void OpenVirusAProcessor::trackMidiEventLocked(const uint8_t* bytes, int len, ju
     }
     if (status == 0x80 || (status == 0x90 && len >= 3 && (bytes[2] & 0x7Fu) == 0)) {
         const uint8_t note = bytes[1] & 0x7Fu;
+        if (note < 64) activeNotesChLo_[ch] &= ~(1ULL << note);
+        else           activeNotesChHi_[ch] &= ~(1ULL << (note - 64));
         if (note < 64) heldLo_ &= ~(1ULL << note);
         if (note >= 64) heldHi_ &= ~(1ULL << (note - 64));
         heldNotesLo.store(heldLo_, std::memory_order_relaxed);
@@ -693,18 +710,42 @@ void OpenVirusAProcessor::applyMidiResetAllControllersLocked() {
     midiCc_.clearPerformance();
 }
 
-void OpenVirusAProcessor::applyPanicLocked(juce::MidiBuffer&) {
+void OpenVirusAProcessor::releaseTrackedNotesLocked() {
+    for (uint8_t ch = 0; ch < 16; ++ch) {
+        uint64_t lo = activeNotesChLo_[ch];
+        uint64_t hi = activeNotesChHi_[ch];
+        for (int n = 0; lo != 0 && n < 64; ++n, lo >>= 1) {
+            if (lo & 1ULL) {
+                const uint8_t off[3] = { static_cast<uint8_t>(0x80 | ch), static_cast<uint8_t>(n), 0 };
+                board_.pushMidiMessage(off, 3);
+            }
+        }
+        for (int n = 0; hi != 0 && n < 64; ++n, hi >>= 1) {
+            if (hi & 1ULL) {
+                const uint8_t off[3] = { static_cast<uint8_t>(0x80 | ch), static_cast<uint8_t>(64 + n), 0 };
+                board_.pushMidiMessage(off, 3);
+            }
+        }
+        activeNotesChLo_[ch] = 0;
+        activeNotesChHi_[ch] = 0;
+    }
     heldLo_ = 0;
     heldHi_ = 0;
     heldNotesLo.store(0, std::memory_order_relaxed);
     heldNotesHi.store(0, std::memory_order_relaxed);
+}
+
+void OpenVirusAProcessor::applyPanicLocked(juce::MidiBuffer&) {
+    releaseTrackedNotesLocked();
     applyMidiResetAllControllersLocked();
     // Use reset() rather than allNotesOff(0) so post-panic notes are never killed on the next block.
     keyboardState.reset();
     for (uint8_t ch = 0; ch < 16; ++ch) {
+        const uint8_t cc64[3]  = { static_cast<uint8_t>(0xB0 | ch), 64, 0 };
         const uint8_t cc120[3] = { static_cast<uint8_t>(0xB0 | ch), 120, 0 };
         const uint8_t cc123[3] = { static_cast<uint8_t>(0xB0 | ch), 123, 0 };
         const uint8_t pb[3] = { static_cast<uint8_t>(0xE0 | ch), 0x00, 0x40 };
+        board_.pushMidiMessage(cc64, 3);
         board_.pushMidiMessage(cc120, 3);
         board_.pushMidiMessage(cc123, 3);
         board_.pushMidiMessage(pb, 3);
@@ -1022,11 +1063,18 @@ void OpenVirusAProcessor::syncBoardToApvtsMessageThread(bool forcePull) {
             uiSendSysExParam(page, part, idx, static_cast<uint8_t>(lastSent));
             return;
         }
-        if (static_cast<int>(val) == lastSent)
+        auto* p = apvts_.getParameter(id);
+        int stored = static_cast<int>(val);
+        float norm = 0.0f;
+        if (p != nullptr) {
+            norm = std::clamp(p->convertTo0to1(static_cast<float>(val)), 0.0f, 1.0f);
+            stored = juce::roundToInt(p->convertFrom0to1(norm));
+        }
+        if (stored == lastSent)
             return;
-        lastSentAtom.store(static_cast<int>(val), std::memory_order_relaxed);
-        if (auto* p = apvts_.getParameter(id))
-            p->setValueNotifyingHost(p->convertTo0to1(static_cast<float>(val)));
+        lastSentAtom.store(stored, std::memory_order_relaxed);
+        if (p != nullptr)
+            p->setValueNotifyingHost(norm);
     };
 
     for (size_t i = 0; i < kNumKnobParams; ++i) {
