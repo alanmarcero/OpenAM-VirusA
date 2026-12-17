@@ -116,7 +116,7 @@ cat > "$work/distribution.xml" <<EOF
     <domains enable_anywhere="false" enable_currentUserHome="true" enable_localSystem="true"/>
     <volume-check>
         <allowed-os-versions>
-            <os-version min="10.13"/>
+            <os-version min="11.0"/>
         </allowed-os-versions>
     </volume-check>
     <choices-outline>

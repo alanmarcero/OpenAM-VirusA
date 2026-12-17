@@ -336,6 +336,31 @@ int main() {
         check(syx.size() == 267 && ok, "Single dump SysEx is 267 bytes and checksum validates");
         check(bank == 1 && prog == 7, "Single dump preserves bank & program");
         check(std::memcmp(src, dst, 256) == 0, "Single dump preserves Page A #0 and all 256 bytes verbatim");
+
+        const auto pA = virusa::params::makeParamSysex(virusa::params::SysExPage::PageA, 0x40, 40, 64);
+        const auto pB = virusa::params::makeParamSysex(virusa::params::SysExPage::PageB, 0x40, 12, 32);
+        const auto pC = virusa::params::makeParamSysex(virusa::params::SysExPage::PageC, 0x00, 125, 2);
+        auto badMfr = pA; badMfr[3] = 0x34u;
+        auto badCmd = pA; badCmd[6] = 0x73u;
+        auto badEnd = pA; badEnd[10] = 0x00u;
+        const uint8_t cc6[3] = { 0xB0u, 6u, 64u };
+        const uint8_t cc38[3] = { 0xB0u, 38u, 64u };
+        const uint8_t cc98[3] = { 0xB0u, 98u, 64u };
+        const uint8_t cc99[3] = { 0xB0u, 99u, 64u };
+        check(virusa::params::isVirusParamChangeSysex(pA.data(), pA.size()) &&
+              virusa::params::isVirusParamChangeSysex(pB.data(), pB.size()) &&
+              virusa::params::isVirusParamChangeSysex(pC.data(), pC.size()) &&
+              !virusa::params::isVirusParamChangeSysex(syx.data(), syx.size()) &&
+              !virusa::params::isVirusParamChangeSysex(badMfr.data(), badMfr.size()) &&
+              !virusa::params::isVirusParamChangeSysex(badCmd.data(), badCmd.size()) &&
+              !virusa::params::isVirusParamChangeSysex(badEnd.data(), badEnd.size()) &&
+              !virusa::params::isVirusParamChangeSysex(pA.data(), 10u) &&
+              !virusa::params::isVirusParamChangeSysex(nullptr, 11u) &&
+              !virusa::params::isVirusParamChangeSysex(cc6, 3u) &&
+              !virusa::params::isVirusParamChangeSysex(cc38, 3u) &&
+              !virusa::params::isVirusParamChangeSysex(cc98, 3u) &&
+              !virusa::params::isVirusParamChangeSysex(cc99, 3u),
+              "isVirusParamChangeSysex matches only 11-byte Page A/B/C SysEx (not dumps or CCs 6/38/98/99)");
     }
 
     // 8. State round-trip (APVTS + CC map + locks + prevLock == true master preservation + foreign root rejection).
@@ -443,11 +468,18 @@ int main() {
                   VirusADeepDrawer::formatParamValue(*d, 14) == "Aux2 R",
                   "part_output_sel is PageC #41 (Out1 L..Aux2 R, default & booted Out1 L+R)");
         }
+        check(findDeepParam("osc2_fm_mode") == nullptr && proc->apvts().getParameter("osc2_fm_mode") == nullptr,
+              "osc2_fm_mode is removed (ignored in OS 2.80)");
         {
-            const auto* d = findDeepParam("osc2_fm_mode");
-            check(d != nullptr && d->page == SysExPage::PageB && d->paramIdx == 34 && d->maxVal == 11 &&
-                  !d->bipolar && VirusADeepDrawer::formatParamValue(*d, 0) == "0",
-                  "osc2_fm_mode is PageB #34 unipolar (0..11)");
+            const auto* d = findDeepParam("global_led_mode");
+            static constexpr const char* kLedExpected[10] = {
+                "Lfo", "ExtIn", "Auto", "Output1", "Output2", "Output3", "Aux1", "Aux2", "Steal", "---"
+            };
+            bool ledOk = (d != nullptr && d->page == SysExPage::PageC && d->paramIdx == 125 &&
+                          d->maxVal == 9 && d->defaultVal == 2);
+            for (int i = 0; i < 10 && ledOk; ++i)
+                ledOk = (VirusADeepDrawer::formatParamValue(*d, i) == kLedExpected[i]);
+            check(ledOk, "global_led_mode is PageC #125 (0..9, default 2) with OS 2.80 ROM labels");
         }
         const auto* w1 = findDeepParam("osc1_wave_sel");
         const auto* w2 = findDeepParam("osc2_wave_sel");
@@ -510,6 +542,17 @@ int main() {
         check(countTooltipWindows(*editor) == 1, "Re-enabling tooltipsEnabled restores TooltipWindow");
         ext.theme = suite::UiTheme::Original;
         editor->applyUiPreferences(ext);
+
+        ext.reducedMotion = true;
+        editor->applyUiPreferences(ext);
+        check(panel.reducedMotion(), "applyUiPreferences forwards reducedMotion=true to panel");
+        ext.reducedMotion = false;
+        editor->applyUiPreferences(ext);
+        check(!panel.reducedMotion() &&
+              virusa::ui::VirusAPanel::effectiveLfoLed(0.1f, true) == 0.0f &&
+              std::abs(virusa::ui::VirusAPanel::effectiveLfoLed(0.5f, true) - 0.85f) < 1e-5f &&
+              std::abs(virusa::ui::VirusAPanel::effectiveLfoLed(0.42f, false) - 0.42f) < 1e-5f,
+              "reducedMotion resets cleanly and effectiveLfoLed quantizes PWM only when enabled");
 
         const auto kc = panel.knobLogicalCenter(16); // flt_cutoff1
         panel.mouseMove(makeMouse(panel, kc, juce::ModifierKeys(), kc));
@@ -637,6 +680,23 @@ int main() {
               "UiSnapshotPod exposes official OS 2.80 ROM CRC32");
 
         suite::ExtendedSettings extInit;
+        check(extInit.rt.midiOutEnabled && extInit.rt.nrpnEnabled && !extInit.reducedMotion,
+              "ExtendedSettings defaults midiOutEnabled=true, nrpnEnabled=true, reducedMotion=false");
+        {
+            suite::ExtendedSettings srcExt;
+            srcExt.rt.midiOutEnabled = false;
+            srcExt.rt.nrpnEnabled = false;
+            srcExt.reducedMotion = true;
+            auto xml = srcExt.toXml();
+            suite::ExtendedSettings dstExt;
+            dstExt.fromXml(xml.get());
+            check(xml != nullptr &&
+                  xml->hasAttribute("midiOutEnabled") &&
+                  xml->hasAttribute("nrpnEnabled") &&
+                  xml->hasAttribute("reducedMotion") &&
+                  !dstExt.rt.midiOutEnabled && !dstExt.rt.nrpnEnabled && dstExt.reducedMotion,
+                  "ExtendedSettings XML round-trips midiOutEnabled, nrpnEnabled, and reducedMotion");
+        }
         extInit.rt.zeroLatencyMode = true;
         extInit.rt.limiterMode = static_cast<int>(suite::SafetyLimiter::Mode::Lookahead);
         suite::ExtendedSettings latest = extInit;
@@ -647,8 +707,14 @@ int main() {
 
         auto* tabs = findDescendant<juce::TabbedComponent>(dlg, [](const juce::TabbedComponent&) { return true; });
         auto* vp = (tabs != nullptr) ? dynamic_cast<juce::Viewport*>(tabs->getTabContentComponent(0)) : nullptr;
-        check(vp != nullptr && vp->getViewedComponent() != nullptr && vp->getViewedComponent()->getHeight() >= 304,
-              "Audio & Latency tab wraps controls in a Viewport tall enough for minimum editor size");
+        auto* viewed = (vp != nullptr) ? vp->getViewedComponent() : nullptr;
+        int maxChildBottom = 0;
+        if (viewed != nullptr) {
+            for (int i = 0; i < viewed->getNumChildComponents(); ++i)
+                maxChildBottom = std::max(maxChildBottom, viewed->getChildComponent(i)->getBottom());
+        }
+        check(vp != nullptr && viewed != nullptr && viewed->getHeight() >= 170 && viewed->getHeight() >= maxChildBottom,
+              "Audio & Latency tab wraps controls in a Viewport sized to fit all children");
 
         auto* zlToggle = findDescendant<juce::ToggleButton>(dlg, [](const juce::ToggleButton& b) {
             return b.getButtonText().startsWith("Zero-Latency Mode");
@@ -675,6 +741,102 @@ int main() {
                   "Enabling Zero-Latency Mode switches Lookahead back to Brickwall");
         }
 
+        if (tabs != nullptr) {
+            auto hasTogglePrefix = [](juce::Component* root, const juce::String& prefix) {
+                if (root == nullptr) return false;
+                return findDescendant<juce::ToggleButton>(*root, [&](const juce::ToggleButton& b) {
+                    return b.getButtonText().startsWith(prefix);
+                }) != nullptr;
+            };
+            auto hasLabelSubstr = [](juce::Component* root, const juce::String& needle) {
+                if (root == nullptr) return false;
+                return findDescendant<juce::Label>(*root, [&](const juce::Label& l) {
+                    return l.getText().containsIgnoreCase(needle);
+                }) != nullptr;
+            };
+            auto hasLabelExact = [](juce::Component* root, const juce::String& exact) {
+                if (root == nullptr) return false;
+                return findDescendant<juce::Label>(*root, [&](const juce::Label& l) {
+                    return l.getText() == exact;
+                }) != nullptr;
+            };
+            auto* midiTab = tabs->getTabContentComponent(1);
+            auto* tuningTab = tabs->getTabContentComponent(2);
+            auto* ifaceTab = tabs->getTabContentComponent(3);
+            check(hasTogglePrefix(midiTab, "Enable MIDI Out") &&
+                  hasTogglePrefix(midiTab, "Enable Virus SysEx Parameter Input"),
+                  "MIDI & CC tab exposes MIDI Out and Virus SysEx Parameter Input toggles");
+            check(hasLabelSubstr(tuningTab, "MTS-ESP") && hasLabelSubstr(tuningTab, "status-only"),
+                  "Tuning & Voice tab labels MTS-ESP as status-only");
+            check(hasTogglePrefix(ifaceTab, "Reduced Motion"),
+                  "Interface & HW tab exposes Reduced Motion toggle");
+
+            static constexpr const char* kHiddenToggles[] = {
+                "CPU Multicore Processing", "OpenGL UI Acceleration",
+                "Authentic Hardware DAC Character", "Enable MPE",
+                "Show On-Screen Keyboard", "Show Docked Bottom Hover Parameter Bar"
+            };
+            static constexpr const char* kHiddenLabels[] = {
+                "HW Safety Buffer:", "Realtime Quality:", "Offline Render Quality:",
+                "Pitch Bend Override:", "Master A4 (Hz):", "Assignable Macros (1-8):"
+            };
+            bool noneHiddenShown = true;
+            for (int t = 0; t < tabs->getNumTabs() && noneHiddenShown; ++t) {
+                auto* page = tabs->getTabContentComponent(t);
+                for (const char* txt : kHiddenToggles) {
+                    if (hasTogglePrefix(page, txt)) noneHiddenShown = false;
+                }
+                for (const char* txt : kHiddenLabels) {
+                    if (hasLabelExact(page, txt)) noneHiddenShown = false;
+                }
+            }
+            check(noneHiddenShown, "ExtendedSettingsDialog hides all unwired controls across every tab");
+
+            auto* saveBtn = (midiTab != nullptr) ? findDescendant<juce::TextButton>(*midiTab, [](const juce::TextButton& b) {
+                return b.getButtonText() == "Save CC Profile";
+            }) : nullptr;
+            auto* loadBtn = (midiTab != nullptr) ? findDescendant<juce::TextButton>(*midiTab, [](const juce::TextButton& b) {
+                return b.getButtonText() == "Load CC Profile";
+            }) : nullptr;
+            check(saveBtn != nullptr && !saveBtn->isEnabled() && loadBtn != nullptr && !loadBtn->isEnabled(),
+                  "Save/Load CC Profile buttons are disabled when callbacks are unset");
+        }
+
+        // Save/Load CC Profile round-trip (.oamcc) and wired dialog button/summary state.
+        {
+            const juce::File tmpProfile = juce::File::getSpecialLocation(juce::File::tempDirectory)
+                .getChildFile("openam_virusa_test_cc_profile.oamcc");
+            tmpProfile.deleteFile();
+            proc->midiCc().assignCc("flt_cutoff1", 74);
+            const bool saved = proc->midiCc().saveProfile(tmpProfile) && tmpProfile.existsAsFile();
+            proc->midiCc().assignCc("flt_cutoff1", -1);
+            const bool cleared = (proc->midiCc().assignment("flt_cutoff1") == -1);
+            const bool loaded = proc->midiCc().loadProfile(tmpProfile) &&
+                                (proc->midiCc().assignment("flt_cutoff1") == 74);
+            suite::ExtendedSettingsDialog::Callbacks wiredCb;
+            wiredCb.onSaveCcProfile = [](const juce::File&) {};
+            wiredCb.onLoadCcProfile = [](const juce::File&) {};
+            suite::ExtendedSettingsDialog wiredDlg(extInit, &proc->midiCc(), nullptr, {}, std::move(wiredCb), "OpenAM-VirusA");
+            wiredDlg.setSize(848, 318);
+            auto* wTabs = findDescendant<juce::TabbedComponent>(wiredDlg, [](const juce::TabbedComponent&) { return true; });
+            auto* wMidi = (wTabs != nullptr) ? wTabs->getTabContentComponent(1) : nullptr;
+            auto* wSave = (wMidi != nullptr) ? findDescendant<juce::TextButton>(*wMidi, [](const juce::TextButton& b) {
+                return b.getButtonText() == "Save CC Profile";
+            }) : nullptr;
+            auto* wLoad = (wMidi != nullptr) ? findDescendant<juce::TextButton>(*wMidi, [](const juce::TextButton& b) {
+                return b.getButtonText() == "Load CC Profile";
+            }) : nullptr;
+            const bool summaryShows = (wMidi != nullptr) && findDescendant<juce::Label>(*wMidi, [](const juce::Label& l) {
+                return l.getText().contains("CC 74");
+            }) != nullptr;
+            proc->midiCc().assignCc("flt_cutoff1", -1);
+            tmpProfile.deleteFile();
+            check(saved && cleared && loaded &&
+                  wSave != nullptr && wSave->isEnabled() &&
+                  wLoad != nullptr && wLoad->isEnabled() && summaryShows,
+                  "Save/Load CC Profile round-trips .oamcc, enables dialog buttons, and renders active CC summary");
+        }
+
         NanBpmPlayHead nanPh;
         proc->setPlayHead(&nanPh);
         juce::AudioBuffer<float> buf(2, 128);
@@ -691,6 +853,212 @@ int main() {
         }
         proc->setPlayHead(nullptr);
         check(allFinite, "NaN host BPM produces strictly finite audio output");
+    }
+
+    // 11. Live OS 2.80 processor runtime: midiOutEnabled, nrpnEnabled, aftertouchCurve, global_led_mode, UI Multi PC.
+    {
+        using virusa::params::SysExPage;
+        using virusa::params::makeParamSysex;
+
+        auto rtProc = std::make_unique<OpenVirusAProcessor>();
+        constexpr int kBlk = 256;
+        rtProc->prepareToPlay(48000.0, kBlk);
+        auto runMs = [&](int ms, const juce::MidiBuffer* firstIn = nullptr,
+                         std::vector<std::vector<uint8_t>>* outMsgs = nullptr) {
+            const int blocks = std::max(1, (ms * 48 + kBlk - 1) / kBlk);
+            juce::AudioBuffer<float> buf(2, kBlk);
+            juce::MidiBuffer midi;
+            for (int i = 0; i < blocks; ++i) {
+                buf.clear();
+                midi.clear();
+                if (i == 0 && firstIn != nullptr)
+                    midi.addEvents(*firstIn, 0, -1, 0);
+                rtProc->processBlock(buf, midi);
+                if (outMsgs == nullptr)
+                    continue;
+                for (const auto meta : midi) {
+                    const auto* d = meta.data;
+                    outMsgs->emplace_back(d, d + meta.numBytes);
+                }
+            }
+        };
+
+        auto ext = rtProc->getExtendedSettings();
+        ext.rt.turboMidi = true;
+        ext.rt.midiOutEnabled = true;
+        ext.rt.nrpnEnabled = true;
+        ext.rt.aftertouchCurve = 0.0f;
+        rtProc->applyExtendedSettings(ext);
+        runMs(150);
+
+        if (rtProc->getUiSnapshot().booted) {
+            // midiOutEnabled gates outgoing Single dump request responses (267-byte SysEx).
+            const uint8_t dumpReq[10] = { 0xF0u, 0x00u, 0x20u, 0x33u, 0x01u, 0x10u, 0x30u, 0x00u, 0x40u, 0xF7u };
+            juce::MidiBuffer reqBuf;
+            reqBuf.addEvent(dumpReq, 10, 0);
+            std::vector<std::vector<uint8_t>> outOff, outOn;
+            ext.rt.midiOutEnabled = false;
+            rtProc->applyExtendedSettings(ext);
+            // Wait >250 ms to clear OS 2.80's cooldown between consecutive Single dump requests.
+            runMs(350, &reqBuf, &outOff);
+            ext.rt.midiOutEnabled = true;
+            rtProc->applyExtendedSettings(ext);
+            runMs(180, &reqBuf, &outOn);
+            bool sawDump = false;
+            for (const auto& m : outOn) {
+                if (m.size() == 267u && m.front() == 0xF0u && m.back() == 0xF7u)
+                    sawDump = true;
+            }
+            check(outOff.empty() && sawDump,
+                  "midiOutEnabled suppresses outgoing MIDI when false and forwards 267-byte SysEx dump when true");
+
+            // nrpnEnabled blocks 11-byte Virus param SysEx without blocking Page A CCs (6/38/98/99).
+            {
+                const uint8_t pc127[5] = { 0xB0u, 0x20u, 0x00u, 0xC0u, 127u };
+                juce::MidiBuffer b;
+                b.addEvent(pc127, 3, 0);
+                b.addEvent(pc127 + 3, 2, 0);
+                runMs(180, &b);
+                const auto before = rtProc->getUiSnapshot();
+                const uint8_t cutTarget = (before.editBuffer[40] == 73u) ? 51u : 73u;
+                const uint8_t cc38Target = (before.editBuffer[38] == 66u) ? 44u : 66u;
+                const uint8_t cc98Target = (before.editBuffer[98] == 66u) ? 44u : 66u;
+                const uint8_t cc99Target = (before.editBuffer[99] == 66u) ? 44u : 66u;
+                const auto cutSyx = makeParamSysex(SysExPage::PageA, 0x40u, 40u, cutTarget);
+
+                ext.rt.nrpnEnabled = false;
+                rtProc->applyExtendedSettings(ext);
+                juce::MidiBuffer in;
+                in.addEvent(cutSyx.data(), static_cast<int>(cutSyx.size()), 0);
+                in.addEvent(juce::MidiMessage::controllerEvent(1, 6, 77), 0);
+                in.addEvent(juce::MidiMessage::controllerEvent(1, 38, cc38Target), 0);
+                in.addEvent(juce::MidiMessage::controllerEvent(1, 98, cc98Target), 0);
+                in.addEvent(juce::MidiMessage::controllerEvent(1, 99, cc99Target), 0);
+                runMs(100, &in);
+                const auto afterBlocked = rtProc->getUiSnapshot();
+
+                ext.rt.nrpnEnabled = true;
+                rtProc->applyExtendedSettings(ext);
+                juce::MidiBuffer in2;
+                in2.addEvent(cutSyx.data(), static_cast<int>(cutSyx.size()), 0);
+                runMs(100, &in2);
+                const auto afterAllowed = rtProc->getUiSnapshot();
+
+                check(afterBlocked.editBuffer[40] == before.editBuffer[40] &&
+                      afterBlocked.editBuffer[38] == cc38Target &&
+                      afterBlocked.editBuffer[98] == cc98Target &&
+                      afterBlocked.editBuffer[99] == cc99Target &&
+                      afterAllowed.editBuffer[40] == cutTarget,
+                      "nrpnEnabled gates 11-byte Virus param SysEx while leaving Page A CCs 6/38/98/99 active");
+            }
+
+            // aftertouchCurve shapes incoming 0xD0 channel pressure and 0xA0 poly pressure via OS 2.80 SoftThru (PageC #120=1).
+            {
+                rtProc->uiSendSysExParam(SysExPage::PageC, 0x00u, 120u, 1u);
+                runMs(60);
+                auto hasMsg = [](const std::vector<std::vector<uint8_t>>& msgs, std::initializer_list<uint8_t> want) {
+                    for (const auto& m : msgs) {
+                        if (m.size() == want.size() && std::equal(m.begin(), m.end(), want.begin()))
+                            return true;
+                    }
+                    return false;
+                };
+                const uint8_t hard64 = static_cast<uint8_t>(suite::shapeVelocity127(64, 1.0f));
+                const uint8_t soft64 = static_cast<uint8_t>(suite::shapeVelocity127(64, -1.0f));
+
+                ext.rt.aftertouchCurve = 1.0f;
+                rtProc->applyExtendedSettings(ext);
+                juce::MidiBuffer inHard;
+                inHard.addEvent(juce::MidiMessage::channelPressureChange(1, 0), 0);
+                inHard.addEvent(juce::MidiMessage::channelPressureChange(1, 64), 0);
+                inHard.addEvent(juce::MidiMessage::aftertouchChange(1, 60, 64), 0);
+                inHard.addEvent(juce::MidiMessage::aftertouchChange(1, 60, 0), 0);
+                std::vector<std::vector<uint8_t>> outHard;
+                runMs(80, &inHard, &outHard);
+
+                ext.rt.aftertouchCurve = -1.0f;
+                rtProc->applyExtendedSettings(ext);
+                juce::MidiBuffer inSoft;
+                inSoft.addEvent(juce::MidiMessage::channelPressureChange(1, 64), 0);
+                std::vector<std::vector<uint8_t>> outSoft;
+                runMs(80, &inSoft, &outSoft);
+
+                ext.rt.aftertouchCurve = 0.0f;
+                rtProc->applyExtendedSettings(ext);
+                rtProc->uiSendSysExParam(SysExPage::PageC, 0x00u, 120u, 0u);
+                runMs(60);
+
+                check(hard64 > 64u && soft64 < 64u &&
+                      hasMsg(outHard, { 0xD0u, 0u }) &&
+                      hasMsg(outHard, { 0xD0u, hard64 }) &&
+                      hasMsg(outHard, { 0xA0u, 60u, hard64 }) &&
+                      hasMsg(outHard, { 0xA0u, 60u, 0u }) &&
+                      hasMsg(outSoft, { 0xD0u, soft64 }),
+                      "aftertouchCurve shapes 0xD0 channel and 0xA0 poly pressure while keeping 0 at 0");
+            }
+
+            // Live OS 2.80 accepts global_led_mode (PageC #125) = 9 and rejects 10.
+            {
+                rtProc->uiSendSysExParam(SysExPage::PageC, 0x00u, 125u, 9u);
+                runMs(60);
+                const uint8_t v9 = rtProc->getUiSnapshot().globalBuffer[125];
+                rtProc->uiSendSysExParam(SysExPage::PageC, 0x00u, 125u, 10u);
+                runMs(60);
+                const uint8_t v10 = rtProc->getUiSnapshot().globalBuffer[125];
+                check(v9 == 9u && v10 == 9u, "Live OS 2.80 accepts global_led_mode=9 and rejects 10");
+            }
+
+            // UI Multi preset selection temporarily enables PageC #86, switches to M1, and restores sysRam[0x2456]=0.
+            {
+                const bool initZero = (rtProc->getUiSnapshot().globalBuffer[86] & 0x7Fu) == 0u;
+                rtProc->uiSelectBankProgram(4, 1); // M1 Play K from Single mode
+                runMs(1100);
+                const auto sM1 = rtProc->getUiSnapshot();
+                const bool m1Ok = std::strstr(sM1.lcdLine0, "M1") != nullptr &&
+                                  std::strstr(sM1.lcdLine0, "Play") != nullptr &&
+                                  (sM1.globalBuffer[86] & 0x7Fu) == 0u;
+
+                // External MIDI PC in Multi mode must still respect MultiPrgChg=0.
+                juce::MidiBuffer extPc;
+                extPc.addEvent(juce::MidiMessage::programChange(1, 2), 0);
+                runMs(300, &extPc);
+                const auto sExt = rtProc->getUiSnapshot();
+                const bool extBlockedOk = std::strstr(sExt.lcdLine0, "Scream") == nullptr &&
+                                          std::strstr(sExt.lcdLine0, "Play") != nullptr;
+
+                // Already-in-Multi UI switch (M1 -> M2 Scream) also restores PageC #86=0.
+                rtProc->uiSelectBankProgram(4, 2);
+                runMs(700);
+                const auto sM2 = rtProc->getUiSnapshot();
+                const bool m2Ok = std::strstr(sM2.lcdLine0, "M2") != nullptr &&
+                                  std::strstr(sM2.lcdLine0, "Scream") != nullptr &&
+                                  (sM2.globalBuffer[86] & 0x7Fu) == 0u;
+
+                // Slow UART (turboMidi=false) UI switch (M2 -> M1 Play) also restores PageC #86=0.
+                ext.rt.turboMidi = false;
+                rtProc->applyExtendedSettings(ext);
+                rtProc->uiSelectBankProgram(4, 1);
+                runMs(1100);
+                const auto sSlow = rtProc->getUiSnapshot();
+                const bool slowOk = std::strstr(sSlow.lcdLine0, "M1") != nullptr &&
+                                    std::strstr(sSlow.lcdLine0, "Play") != nullptr &&
+                                    (sSlow.globalBuffer[86] & 0x7Fu) == 0u;
+
+                // Explicit external PageC #86=1 cancels pending restore.
+                ext.rt.turboMidi = true;
+                rtProc->applyExtendedSettings(ext);
+                rtProc->uiSelectBankProgram(4, 2);
+                runMs(50);
+                const auto extEn = makeParamSysex(SysExPage::PageC, 0x00u, 86u, 1u);
+                juce::MidiBuffer extEnBuf;
+                extEnBuf.addEvent(extEn.data(), static_cast<int>(extEn.size()), 0);
+                runMs(500, &extEnBuf);
+                const bool cancelOk = (rtProc->getUiSnapshot().globalBuffer[86] & 0x7Fu) == 1u;
+
+                check(initZero && m1Ok && extBlockedOk && m2Ok && slowOk && cancelOk,
+                      "UI Multi PC selects M1/M2 (turbo & slow) and restores PageC #86=0; external PC honors 0 and external #86 cancels restore");
+            }
+        }
     }
 
     std::printf("[SUMMARY] test_virusa_ui: %d passed, %d failed\n", gPass, gFail);

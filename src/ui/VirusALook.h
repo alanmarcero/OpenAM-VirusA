@@ -117,9 +117,11 @@ public:
     static void drawVirusKnobBody(juce::Graphics& g, float cx, float cy, float diameter,
                                   float norm01, bool hovered, bool dragging);
     static void drawSwitchWell(juce::Graphics& g, juce::Rectangle<float> bounds);
-    static void drawYellowLed(juce::Graphics& g, float cx, float cy, float radius, float brightness01);
+    static void drawYellowLed(juce::Graphics& g, float cx, float cy, float radius, float brightness01,
+                              bool reducedBloom = false);
     static void drawVirusSwitch(juce::Graphics& g, juce::Rectangle<float> bounds,
-                                bool lightGrey, bool pressed, bool hasLed, bool ledOn, bool hovered);
+                                bool lightGrey, bool pressed, bool hasLed, bool ledOn, bool hovered,
+                                bool reducedBloom = false);
     static void drawVirusLcd(juce::Graphics& g, juce::Rectangle<float> bezel,
                              const uint8_t raw0[16], const uint8_t raw1[16],
                              const uint8_t cgram[64], bool displayOn);

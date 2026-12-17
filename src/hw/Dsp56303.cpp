@@ -97,6 +97,19 @@ inline bool isAccReg(uint8_t reg, int accIdx) {
            reg == Dsp56303::REG_B1 || reg == Dsp56303::REG_B2;
 }
 
+inline uint32_t reverseBits16(uint32_t v) noexcept {
+    uint32_t out = 0u;
+    for (int i = 0; i < 16; ++i)
+        out = (out << 1) | ((v >> i) & 1u);
+    return out;
+}
+
+inline uint32_t applyBitOp(uint32_t base, uint32_t bitMask, uint8_t kind) noexcept {
+    if (kind == 0u) return base & ~bitMask;
+    if (kind == 1u) return base | bitMask;
+    return base ^ bitMask;
+}
+
 #if defined(__GNUC__) || defined(__clang__)
 inline __attribute__((always_inline)) uint32_t calcModuloAddr(uint32_t cur, uint32_t mVal, int32_t delta) noexcept {
     const uint32_t p2 = 1u << (32 - __builtin_clz(mVal));
@@ -906,38 +919,33 @@ bool Dsp56303::evalCond(uint8_t cc) const {
 }
 
 void Dsp56303::updateAddrReg(uint8_t regIdx, int32_t delta) {
-    const uint32_t mod = m[regIdx] & kMask24;
+    // DSP56300FM Table 4-2: $XXFFFF linear (mod 2^24), $XX0000 16-bit reverse-carry,
+    // $XX0001..$XX7FFF modulo M+1, $XX8001..$XXBFFF (0x8000 | (2^k - 1)) multi-wrap modulo 2^k;
+    // reserved encodings ($XX8000, $XXC000..$XXFFFE, non-power-of-two $XX8000..$XXBFFF) fall back to linear.
+    const uint32_t m16 = m[regIdx] & 0xFFFFu;
     const uint32_t cur = r[regIdx] & kMask24;
-    if (mod == 0xFFFFFFu) {
-        r[regIdx] = (cur + static_cast<uint32_t>(delta)) & kMask24;
+    const uint32_t uDelta = static_cast<uint32_t>(delta);
+    if (m16 == 0xFFFFu) {
+        r[regIdx] = (cur + uDelta) & kMask24;
         return;
     }
-    if (mod == 0) {
-        uint32_t revC = 0;
-        uint32_t revD = 0;
-        const uint32_t d = static_cast<uint32_t>(delta);
-        for (int bIdx = 0; bIdx < 16; ++bIdx) {
-            revC = (revC << 1) | ((cur >> bIdx) & 1u);
-            revD = (revD << 1) | ((d >> bIdx) & 1u);
+    if (m16 == 0u) {
+        const uint32_t sum = (reverseBits16(cur) + reverseBits16(uDelta)) & 0xFFFFu;
+        r[regIdx] = (cur & 0xFF0000u) | reverseBits16(sum);
+        return;
+    }
+    if (m16 <= 0x7FFFu) {
+        r[regIdx] = calcModuloAddr(cur, m16, delta);
+        return;
+    }
+    if (m16 <= 0xBFFFu) {
+        const uint32_t mask = m16 & 0x3FFFu;
+        if (mask != 0u && (mask & (mask + 1u)) == 0u) {
+            r[regIdx] = (cur & ~mask) | ((cur + uDelta) & mask);
+            return;
         }
-        const uint32_t sum = (revC + revD) & 0xFFFFu;
-        uint32_t out = 0;
-        for (int bIdx = 0; bIdx < 16; ++bIdx)
-            out = (out << 1) | ((sum >> bIdx) & 1u);
-        r[regIdx] = (cur & 0xFF0000u) | out;
-        return;
     }
-    if (mod < 0x800000u) {
-        r[regIdx] = calcModuloAddr(cur, mod, delta);
-        return;
-    }
-    // Multiple wrap-around modulo 2^k (DSP56300FM Table 5-2: M = 0x800000 | (2^k - 1)).
-    const uint32_t mask = mod & 0x7FFFFFu;
-    if (mask != 0 && (mask & (mask + 1u)) == 0) {
-        r[regIdx] = (cur & ~mask) | ((cur + static_cast<uint32_t>(delta)) & mask);
-        return;
-    }
-    r[regIdx] = (cur + static_cast<uint32_t>(delta)) & kMask24;
+    r[regIdx] = (cur + uDelta) & kMask24;
 }
 
 uint32_t Dsp56303::calcEa(uint8_t eaMode, bool& isImm, uint32_t& extWord, bool& usedExt, bool fetchExt) {
@@ -2139,21 +2147,19 @@ VA_COLD_ABI void Dsp56303::execNonParallel(uint32_t op) {
                 }
                 return;
             }
-            // BCLR/BSET/BCHG/BTST reg (0x0AC040, 0x0BC040)
+            // BCLR/BSET/BCHG/BTST reg (0x0AC040, 0x0BC040): copy prior D[n] -> C before modifying D[n].
             if ((op & 0xFEC0C0u) == 0x0AC040u) {
                 const uint8_t reg = static_cast<uint8_t>((op >> 8) & 0x3Fu);
-                const bool b5 = ((op >> 5) & 1u) != 0;
+                const uint8_t kind = static_cast<uint8_t>(((op >> 5) & 1u) | (((pfx == 0xB) ? 1u : 0u) << 1));
                 const uint32_t bit = op & 0x1Fu;
                 const uint32_t bitMask = 1u << bit;
                 const uint32_t v = readReg(reg);
-                const bool oldBit = (v & bitMask) != 0;
-                const bool isBtst = (pfx == 0xB && b5);
-                if (pfx == 0xA)
-                    writeReg(reg, b5 ? (v | bitMask) : (v & ~bitMask));
-                if (pfx == 0xB && !b5)
-                    writeReg(reg, v ^ bitMask);
-                if (reg != REG_SR || bit != 0 || isBtst)
-                    sr = oldBit ? (sr | SR_C) : (sr & ~SR_C);
+                const bool oldBit = (v & bitMask) != 0u;
+                sr = oldBit ? (sr | SR_C) : (sr & ~SR_C);
+                if (kind == 3u)
+                    return;
+                const uint32_t base = (reg == REG_SR) ? sr : v;
+                writeReg(reg, applyBitOp(base, bitMask, kind));
                 return;
             }
             // BCLR/BSET/BCHG/BTST pp / ea / aa
@@ -2346,20 +2352,20 @@ VA_COLD_ABI void Dsp56303::execNonParallel(uint32_t op) {
                     updateCcrFromAcc(res56, true, false, true, false);
                     return;
                 }
-                // CMPU S, D (0x0C1FF0): compare full 56-bit unsigned D against S1
-                // (24-bit S1 aligned to bits 47..24, zero-extended in 55..48 and zero-filled in 23..0).
+                // CMPU S, D (0x0C1FF0): compare 48-bit unsigned D1:D0 against S1:S0 or S24<<24 (DSP56300FM).
                 if ((op & 0xFFFFF0u) == 0x0C1FF0u) {
+                    constexpr uint64_t kMask48 = 0x0000FFFFFFFFFFFFULL;
                     const uint8_t ggg = static_cast<uint8_t>((op >> 1) & 7u);
                     const int dIdx = op & 1;
-                    const uint64_t uD = static_cast<uint64_t>(readAcc56(dIdx)) & 0x00FFFFFFFFFFFFFFULL;
-                    const uint64_t uS = (ggg == 0)
-                        ? (static_cast<uint64_t>(readAcc56(dIdx ^ 1)) & 0x00FFFFFFFFFFFFFFULL)
+                    const uint64_t uD48 = static_cast<uint64_t>(readAcc56(dIdx)) & kMask48;
+                    const uint64_t uS48 = (ggg == 0u)
+                        ? (static_cast<uint64_t>(readAcc56(dIdx ^ 1)) & kMask48)
                         : (static_cast<uint64_t>(readReg(decodeSssReg(ggg)) & kMask24) << 24);
-                    const uint64_t uRes = (uD - uS) & 0x00FFFFFFFFFFFFFFULL;
+                    const uint64_t uRes48 = (uD48 - uS48) & kMask48;
                     sr &= ~(SR_C | SR_Z | SR_N | SR_V);
-                    if (uD == uS) sr |= SR_Z;
-                    if (uD < uS) sr |= SR_C;
-                    if ((uRes & (1ULL << 55)) != 0) sr |= SR_N;
+                    if (uRes48 == 0u) sr |= SR_Z;
+                    if (uD48 < uS48) sr |= SR_C;
+                    if ((uRes48 & (1ULL << 47)) != 0u) sr |= SR_N;
                     return;
                 }
             }
@@ -3427,10 +3433,11 @@ int Dsp56303::runInstructions(int maxInsns) {
         if (V56_UNLIKELY(addr >= 0xFFFF80u)) wrPeriphSlow(addr, val);
     };
     auto modStep = [&](uint8_t reg, uint32_t cur, uint32_t mod, int32_t delta) V56_INL -> uint32_t {
-        if (mod == 0xFFFFFFu)
+        const uint32_t m16 = mod & 0xFFFFu;
+        if (V56_LIKELY(m16 == 0xFFFFu))
             return (cur + static_cast<uint32_t>(delta)) & kMask24;
-        if (mod > 0 && mod < 0x800000u)
-            return calcModuloAddr(cur, mod, delta);
+        if (m16 != 0u && m16 <= 0x7FFFu)
+            return calcModuloAddr(cur & kMask24, m16, delta);
         const uint32_t saved = rP[reg];
         rP[reg] = cur;
         updateAddrReg(reg, delta);
@@ -4319,16 +4326,15 @@ int Dsp56303::runInstructions(int maxInsns) {
         L_BitOpReg: {
             const uint32_t bitMask = 1u << dec->b;
             const uint8_t reg = dec->a;
-            const uint32_t v = (reg == REG_SR) ? rSr : rdReg(reg);
-            const bool oldBit = (v & bitMask) != 0;
+            const uint32_t v = (reg == REG_SR) ? (rSr & 0xFBEFFFu) : rdReg(reg);
+            const bool oldBit = (v & bitMask) != 0u;
+            rSr = oldBit ? (rSr | SR_C) : (rSr & ~SR_C);
             if (dec->c != 3u) {
-                const uint32_t nv = (dec->c == 0u) ? (v & ~bitMask)
-                                  : ((dec->c == 1u) ? (v | bitMask) : (v ^ bitMask));
+                const uint32_t base = (reg == REG_SR) ? rSr : v;
+                const uint32_t nv = applyBitOp(base, bitMask, dec->c);
                 if (reg == REG_SR) {
                     const uint32_t prevLa = laPlus1;
                     rSr = nv & 0xFBEFFFu;
-                    if (dec->b != 0u)
-                        rSr = oldBit ? (rSr | SR_C) : (rSr & ~SR_C);
                     laPlus1 = (rSr & SR_LF) ? ((la + 1u) & kMask24) : 0xFFFFFFFFu;
                     irqReady = hasServiceableIrq(rSr);
                     if (irqReady || laPlus1 != prevLa) stopPc = rPc;
@@ -4336,7 +4342,6 @@ int Dsp56303::runInstructions(int maxInsns) {
                 }
                 wrReg(reg, nv);
             }
-            rSr = oldBit ? (rSr | SR_C) : (rSr & ~SR_C);
             V56_END_OP();
         }
         L_JBitReg: {

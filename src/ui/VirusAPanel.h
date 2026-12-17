@@ -53,6 +53,9 @@ public:
     void setSnapshotOverride(const OpenVirusAProcessor::UiSnapshotPod& snap, bool active);
     void setQwertyEnabled(bool enabled) noexcept { qwertyEnabled_ = enabled; }
     void setScrollWheelEnabled(bool enabled) noexcept { scrollWheelEnabled_ = enabled; }
+    void setReducedMotion(bool reduced);
+    bool reducedMotion() const noexcept { return reducedMotion_; }
+    static float effectiveLfoLed(float pwm, bool reduced) noexcept;
     void setSuppressNativePopup(bool suppress) noexcept { suppressNativePopup_ = suppress; }
     const juce::String& lastPopupParamId() const noexcept { return lastPopupParamId_; }
     void invalidateBackdrop() { backdropCache_ = juce::Image(); }
@@ -155,6 +158,7 @@ private:
     bool hasOverride_ = false;
     bool qwertyEnabled_ = true;
     bool scrollWheelEnabled_ = true;
+    bool reducedMotion_ = false;
     bool menuSuppressedDrag_ = false;
     bool suppressNativePopup_ = false;
     juce::String lastPopupParamId_;
