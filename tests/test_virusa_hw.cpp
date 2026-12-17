@@ -152,6 +152,25 @@ void testCpuDspPrimitives() {
         check(d.x0 == 0x7FFFFFu && (d.sr & virusa::Dsp56303::SR_L) != 0,
               "DSP56303 SR_S1 scale-up saturates +0x40000000000000 to +0x7FFFFF without sign flip");
 
+        // RND and MACR 56-bit overflow must set V and sticky L
+        d.sr = 0x0300u;
+        d.a = 0x007FFFFFFFFFFFFELL;
+        d.writeP(5, 0x200011u); // RND A
+        d.pc = 5;
+        d.step();
+        const bool rndStepOk = (d.a == -0x0080000000000000LL) &&
+                               ((d.sr & (virusa::Dsp56303::SR_V | virusa::Dsp56303::SR_L)) ==
+                                (virusa::Dsp56303::SR_V | virusa::Dsp56303::SR_L));
+        d.sr = 0x0300u;
+        d.a = 0x007FFFFFFFFFFFFELL;
+        d.x0 = 0x7FFFFFu;
+        d.writeP(6, 0x200083u); // MACR +X0, X0, A
+        d.pc = 6;
+        d.runInstructions(1);
+        const bool macrRunOk = ((d.sr & (virusa::Dsp56303::SR_V | virusa::Dsp56303::SR_L)) ==
+                                (virusa::Dsp56303::SR_V | virusa::Dsp56303::SR_L));
+        check(rndStepOk && macrRunOk, "DSP56303 RND and MACR set V|L on 56-bit overflow");
+
         // Unloaded-ROM renderHostBlock zero-fills outputs and tolerates null/non-positive
         virusa::VirusABoard empty;
         float z[4] = { 1.0f, -2.0f, 3.0f, -4.0f };

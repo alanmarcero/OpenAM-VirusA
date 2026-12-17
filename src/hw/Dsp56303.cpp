@@ -74,8 +74,7 @@ inline int64_t roundAcc56(int64_t acc, bool twoComplementRound) {
     int64_t res = acc + kHalf;
     if (!twoComplementRound && (res & 0x00FFFFFFLL) == 0)
         res &= ~0x01000000LL;
-    res &= ~0x00FFFFFFLL;
-    return (res << 8) >> 8;
+    return res & ~0x00FFFFFFLL;
 }
 
 inline bool isAccReg(uint8_t reg, int accIdx) {
@@ -1035,8 +1034,9 @@ void Dsp56303::execParallelAlu(uint8_t aluByte, int64_t& aOut, int64_t& bOut,
         if (kkk == 0) { setDest(dIdx, doAdd56(accD, accS, false)); return; }
         if (kkk == 1) {
             const int64_t res = roundAcc56(accD, (sr & SR_RM) != 0);
-            setDest(dIdx, res);
-            if (updateCcr) updateCcrFromAcc(res, false, false, true, false);
+            const int64_t res56 = signExt56(res);
+            setDest(dIdx, res56);
+            if (updateCcr) updateCcrFromAcc(res56, false, false, true, res != res56);
             return;
         }
         if (kkk == 2) { setDest(dIdx, doAdd56(signExt56(accD << 1), accS, false)); return; }
