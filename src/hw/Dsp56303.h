@@ -410,13 +410,29 @@ private:
         return static_cast<uint32_t>((acc >> 24) & kMask24);
     }
 
+    inline void fastReadAcc48Limited(int64_t acc, uint32_t& hi, uint32_t& lo) {
+        if ((sr & (SR_S0 | SR_S1)) != 0)
+            acc = (sr & SR_S1) ? (acc << 1) : (acc >> 1);
+        const int64_t ext = acc >> 47;
+        if (ext != 0 && ext != -1) {
+            sr |= SR_L;
+            if (acc >= 0) { hi = 0x7FFFFFu; lo = 0xFFFFFFu; }
+            else          { hi = 0x800000u; lo = 0x000000u; }
+            return;
+        }
+        hi = static_cast<uint32_t>((acc >> 24) & kMask24);
+        lo = static_cast<uint32_t>(acc & kMask24);
+    }
+
     inline void fastUpdateCcr(int64_t res56) {
         uint32_t s = sr & ~(SR_N | SR_Z | SR_E | SR_U | SR_V);
         if (res56 == 0) s |= SR_Z;
         if (res56 < 0)  s |= SR_N;
-        const int64_t ext = res56 >> 47;
+        int64_t v = res56;
+        if ((s & (SR_S0 | SR_S1)) != 0) v = (s & SR_S1) ? (v << 1) : (v >> 1);
+        const int64_t ext = v >> 47;
         if (ext != 0 && ext != -1) s |= SR_E;
-        if (((res56 ^ (res56 << 1)) & (1LL << 47)) == 0) s |= SR_U;
+        if (((v ^ (v << 1)) & (1LL << 47)) == 0) s |= SR_U;
         sr = s;
     }
 

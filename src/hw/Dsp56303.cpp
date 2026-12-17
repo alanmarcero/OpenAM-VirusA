@@ -822,9 +822,11 @@ void Dsp56303::updateCcrFromAcc(int64_t res56, bool updateC, bool carry, bool up
 
     if (res56 == 0) sr |= SR_Z;
     if (res56 < 0)  sr |= SR_N;
-    const int64_t ext = res56 >> 47;
+    int64_t v = res56;
+    if ((sr & (SR_S0 | SR_S1)) != 0) v = (sr & SR_S1) ? (v << 1) : (v >> 1);
+    const int64_t ext = v >> 47;
     if (ext != 0 && ext != -1) sr |= SR_E;
-    if (((res56 ^ (res56 << 1)) & (1LL << 47)) == 0) sr |= SR_U;
+    if (((v ^ (v << 1)) & (1LL << 47)) == 0) sr |= SR_U;
     if (updateV && overflow) sr |= (SR_V | SR_L);
     if (updateC && carry) sr |= SR_C;
 }
@@ -1289,8 +1291,8 @@ VA_COLD_ABI void Dsp56303::execParallel(uint32_t op, uint8_t moveType) {
                     case 1: vx = readReg(REG_B1); vy = readReg(REG_B0); break;
                     case 2: vx = x1; vy = x0; break;
                     case 3: vx = y1; vy = y0; break;
-                    case 4: vx = readReg(REG_A); vy = readReg(REG_A0); break;
-                    case 5: vx = readReg(REG_B); vy = readReg(REG_B0); break;
+                    case 4: fastReadAcc48Limited(a, vx, vy); break;
+                    case 5: fastReadAcc48Limited(b, vx, vy); break;
                     case 6: vx = readReg(REG_A); vy = readReg(REG_B); break;
                     case 7: vx = readReg(REG_B); vy = readReg(REG_A); break;
                 }
@@ -2973,8 +2975,8 @@ VA_COLD_ABI void Dsp56303::execDecoded(const DecodedOp& dec) {
                     case 1: vx = static_cast<uint32_t>((b >> 24) & kMask24); vy = static_cast<uint32_t>(b & kMask24); break;
                     case 2: vx = x1; vy = x0; break;
                     case 3: vx = y1; vy = y0; break;
-                    case 4: vx = fastReadAccLimited(a); vy = static_cast<uint32_t>(a & kMask24); break;
-                    case 5: vx = fastReadAccLimited(b); vy = static_cast<uint32_t>(b & kMask24); break;
+                    case 4: fastReadAcc48Limited(a, vx, vy); break;
+                    case 5: fastReadAcc48Limited(b, vx, vy); break;
                     case 6: vx = fastReadAccLimited(a); vy = fastReadAccLimited(b); break;
                     case 7: vx = fastReadAccLimited(b); vy = fastReadAccLimited(a); break;
                 }
@@ -3440,9 +3442,11 @@ int Dsp56303::runInstructions(int maxInsns) {
         uint32_t s = rSr & ~(SR_N | SR_Z | SR_E | SR_U | SR_V);
         if (res56 == 0) s |= SR_Z;
         if (res56 < 0)  s |= SR_N;
-        const int64_t ext = res56 >> 47;
+        int64_t v = res56;
+        if (__builtin_expect((s & (SR_S0 | SR_S1)) != 0, 0)) v = (s & SR_S1) ? (v << 1) : (v >> 1);
+        const int64_t ext = v >> 47;
         if (ext != 0 && ext != -1) s |= SR_E;
-        if (((res56 ^ (res56 << 1)) & (1LL << 47)) == 0) s |= SR_U;
+        if (((v ^ (v << 1)) & (1LL << 47)) == 0) s |= SR_U;
         rSr = s;
     };
     auto evalCondFast = [&](uint8_t cc) V56_INL -> bool {
@@ -4099,8 +4103,8 @@ int Dsp56303::runInstructions(int maxInsns) {
                     case 1: vx = static_cast<uint32_t>((rB >> 24) & kMask24); vy = static_cast<uint32_t>(rB & kMask24); break;
                     case 2: vx = xyP[1]; vy = xyP[0]; break;
                     case 3: vx = xyP[3]; vy = xyP[2]; break;
-                    case 4: vx = limAcc(rA); vy = static_cast<uint32_t>(rA & kMask24); break;
-                    case 5: vx = limAcc(rB); vy = static_cast<uint32_t>(rB & kMask24); break;
+                    case 4: sr = rSr; fastReadAcc48Limited(rA, vx, vy); rSr = sr; break;
+                    case 5: sr = rSr; fastReadAcc48Limited(rB, vx, vy); rSr = sr; break;
                     case 6: vx = limAcc(rA); vy = limAcc(rB); break;
                     default: vx = limAcc(rB); vy = limAcc(rA); break;
                 }

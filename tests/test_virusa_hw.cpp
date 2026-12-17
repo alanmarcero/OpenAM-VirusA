@@ -231,6 +231,21 @@ void testCpuDspPrimitives() {
                     parOk = false;
             }
             check(parOk, "DSP56303 runInstructions() matches step() for parallel moves into A0/A1 and L-moves");
+
+            // Wave 3B regressions: MOVE A, L:$10 48-bit saturation; E/U under SR_S0/SR_S1
+            d.writeP(0x144, 0x481000u); // MOVE A, L:$10
+            d.writeP(0x145, 0x000000u);
+            d.a = 0x0123456789ABCDELL; d.sr = 0x0300u; d.pc = 0x144; d.runInstructions(1);
+            const bool lPos = (d.readX(0x10) == 0x7FFFFFu && d.readY(0x10) == 0xFFFFFFu && (d.sr & virusa::Dsp56303::SR_L) != 0u);
+            d.a = -0x0123456789ABCDELL; d.sr = 0x0300u; d.pc = 0x144; d.step();
+            const bool lNeg = (d.readX(0x10) == 0x800000u && d.readY(0x10) == 0x000000u && (d.sr & virusa::Dsp56303::SR_L) != 0u);
+            check(lPos && lNeg, "DSP56303 MOVE A, L:$10 performs 48-bit saturation on overflow");
+            d.writeP(0x146, 0x200003u); d.writeP(0x147, 0x000000u);
+            d.a = 1LL << 46; d.sr = 0x0300u | virusa::Dsp56303::SR_S0; d.pc = 0x146; d.runInstructions(1);
+            const bool euS0 = (d.sr & (virusa::Dsp56303::SR_E | virusa::Dsp56303::SR_U)) == virusa::Dsp56303::SR_U;
+            d.a = 1LL << 46; d.sr = 0x0300u | virusa::Dsp56303::SR_S1; d.pc = 0x146; d.step();
+            const bool euS1 = (d.sr & (virusa::Dsp56303::SR_E | virusa::Dsp56303::SR_U)) == virusa::Dsp56303::SR_E;
+            check(euS0 && euS1, "DSP56303 E/U flags shift with SR_S0/SR_S1 scaling modes");
         }
 
         // Sab80c535 ORL/ANL C, bit must always fetch operand byte (no short-circuit)
