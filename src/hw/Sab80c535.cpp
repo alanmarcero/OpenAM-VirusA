@@ -623,8 +623,8 @@ int Sab80c535::step() {
         case 0x46: case 0x47: ACC |= iram[getR(op & 1)]; updateParity(); break;
         case 0x48: case 0x49: case 0x4A: case 0x4B:
         case 0x4C: case 0x4D: case 0x4E: case 0x4F: ACC |= getR(op & 7); updateParity(); break;
-        case 0x72: setCY(getCY() || readBit(fetch())); cyc = 2; break;
-        case 0xA0: setCY(getCY() || !readBit(fetch())); cyc = 2; break;
+        case 0x72: { const bool b = readBit(fetch()); setCY(getCY() || b); cyc = 2; break; }
+        case 0xA0: { const bool b = readBit(fetch()); setCY(getCY() || !b); cyc = 2; break; }
 
         // ANL
         case 0x52: { const uint8_t a = fetch(); writeDirect(a, static_cast<uint8_t>(readDirect(a, true) & ACC)); break; }
@@ -634,8 +634,8 @@ int Sab80c535::step() {
         case 0x56: case 0x57: ACC &= iram[getR(op & 1)]; updateParity(); break;
         case 0x58: case 0x59: case 0x5A: case 0x5B:
         case 0x5C: case 0x5D: case 0x5E: case 0x5F: ACC &= getR(op & 7); updateParity(); break;
-        case 0x82: setCY(getCY() && readBit(fetch())); cyc = 2; break;
-        case 0xB0: setCY(getCY() && !readBit(fetch())); cyc = 2; break;
+        case 0x82: { const bool b = readBit(fetch()); setCY(getCY() && b); cyc = 2; break; }
+        case 0xB0: { const bool b = readBit(fetch()); setCY(getCY() && !b); cyc = 2; break; }
 
         // XRL
         case 0x62: { const uint8_t a = fetch(); writeDirect(a, static_cast<uint8_t>(readDirect(a, true) ^ ACC)); break; }
