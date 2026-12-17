@@ -95,6 +95,7 @@ if(OPENAMVIRUSA_BUILD_PLUGIN)
         COPY_PLUGIN_AFTER_BUILD FALSE
         VST3_CATEGORIES Instrument Synth
         AU_MAIN_TYPE kAudioUnitType_MusicDevice
+        ICON_BIG "${CMAKE_CURRENT_SOURCE_DIR}/assets/icon.png"
         MICROPHONE_PERMISSION_ENABLED FALSE)
 
     juce_add_binary_data(OpenAMVirusAFonts
