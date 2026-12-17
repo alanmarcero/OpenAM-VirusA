@@ -1508,11 +1508,12 @@ void Dsp56303::execNonParallel(uint32_t op) {
     auto execExtract = [&](uint32_t ctrl, int s2Idx, int dIdx, bool isUnsigned) {
         const uint32_t width = (ctrl >> 12) & 0x3Fu;
         const uint32_t offset = ctrl & 0x3Fu;
-        const uint64_t uVal = static_cast<uint64_t>(readAcc56(s2Idx)) & 0x00FFFFFFFFFFFFFFULL;
+        const int64_t sVal = readAcc56(s2Idx);
+        const uint64_t uVal = static_cast<uint64_t>(sVal) & 0x00FFFFFFFFFFFFFFULL;
         uint64_t resU = 0;
         if (width > 0 && offset < 56) {
-            const uint64_t shifted = uVal >> offset;
             const uint64_t mask = (width >= 56) ? 0x00FFFFFFFFFFFFFFULL : ((1ULL << width) - 1ULL);
+            const uint64_t shifted = isUnsigned ? (uVal >> offset) : static_cast<uint64_t>(sVal >> offset);
             resU = shifted & mask;
             if (!isUnsigned && width < 56 && ((resU >> (width - 1)) & 1ULL))
                 resU |= (~mask) & 0x00FFFFFFFFFFFFFFULL;
