@@ -127,7 +127,8 @@ jobs:
           Copy-Item -Recurse "$a/VST3/OpenAM-VirusA.vst3" $o/
           if (Test-Path "$a/CLAP/OpenAM-VirusA.clap") { Copy-Item -Recurse "$a/CLAP/OpenAM-VirusA.clap" $o/ }
           Copy-Item "$a/Standalone/OpenAM-VirusA.exe" $o/
-          Copy-Item README.md, LICENSE, roms/README.md, fonts/OFL-*.txt $o/ -ErrorAction SilentlyContinue
+          Copy-Item README.md, LICENSE, fonts/OFL-*.txt $o/ -ErrorAction SilentlyContinue
+          Copy-Item roms/README.md "$o/ROM-LICENSE.md"
           Compress-Archive -Path "$o/*" -DestinationPath "$o.zip" -Force
 
       - name: Package (macOS Universal .zip + .pkg)

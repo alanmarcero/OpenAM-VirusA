@@ -8,8 +8,20 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <filesystem>
 #include <fstream>
+#if defined(_WIN32)
+ #ifndef NOMINMAX
+  #define NOMINMAX
+ #endif
+ #ifndef WIN32_LEAN_AND_MEAN
+  #define WIN32_LEAN_AND_MEAN
+ #endif
+ #include <windows.h>
+#else
+ #include <dirent.h>
+ #include <sys/stat.h>
+ #include <unistd.h>
+#endif
 
 namespace virusa {
 
@@ -750,25 +762,94 @@ bool VirusARomLoader::loadFromMemory(const uint8_t* data, size_t size,
     return false;
 }
 
+namespace {
+
+std::string pathBaseName(const std::string& p) {
+    const size_t pos = p.find_last_of("/\\");
+    if (pos == std::string::npos)
+        return p;
+    return p.substr(pos + 1);
+}
+
+std::string pathParentDir(const std::string& p) {
+    const size_t pos = p.find_last_of("/\\");
+    if (pos == std::string::npos)
+        return ".";
+    if (pos == 0)
+        return p.substr(0, 1);
+    return p.substr(0, pos);
+}
+
+std::string pathJoin(const std::string& a, const std::string& b) {
+    if (a.empty())
+        return b;
+    const char last = a.back();
+    if (last == '/' || last == '\\')
+        return a + b;
+#if defined(_WIN32)
+    return a + "\\" + b;
+#else
+    return a + "/" + b;
+#endif
+}
+
+std::string currentWorkDir() {
+#if defined(_WIN32)
+    char buf[MAX_PATH]{};
+    const DWORD n = GetCurrentDirectoryA(MAX_PATH, buf);
+    return (n > 0 && n < MAX_PATH) ? std::string(buf, n) : ".";
+#else
+    char buf[4096]{};
+    return (getcwd(buf, sizeof(buf)) != nullptr) ? std::string(buf) : ".";
+#endif
+}
+
+// Portable directory listing avoiding std::filesystem so macOS 10.13 deployment builds cleanly.
+std::vector<std::string> listRegularFilesInDir(const std::string& dir) {
+    std::vector<std::string> out;
+#if defined(_WIN32)
+    WIN32_FIND_DATAA fd{};
+    HANDLE h = FindFirstFileA(pathJoin(dir, "*").c_str(), &fd);
+    if (h == INVALID_HANDLE_VALUE)
+        return out;
+    do {
+        if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0)
+            out.emplace_back(fd.cFileName);
+    } while (FindNextFileA(h, &fd));
+    FindClose(h);
+#else
+    DIR* d = opendir(dir.c_str());
+    if (d == nullptr)
+        return out;
+    while (struct dirent* ent = readdir(d)) {
+        if (ent->d_name[0] == '.' && (ent->d_name[1] == '\0' || (ent->d_name[1] == '.' && ent->d_name[2] == '\0')))
+            continue;
+        struct stat st{};
+        const std::string full = pathJoin(dir, ent->d_name);
+        if (stat(full.c_str(), &st) == 0 && S_ISREG(st.st_mode))
+            out.emplace_back(ent->d_name);
+    }
+    closedir(d);
+#endif
+    return out;
+}
+
+} // namespace
+
 bool VirusARomLoader::loadFromFile(const std::string& path, VirusARomImage& out) {
-    namespace fs = std::filesystem;
-    const fs::path p(path);
-    const std::string low = toLowerCopy(p.filename().string());
+    const std::string low = toLowerCopy(pathBaseName(path));
 
     // If user selected First_A_28.mid or second_A_28.mid, pair it automatically with its sibling.
     if (low.size() >= 4 && low.compare(low.size() - 4, 4, ".mid") == 0) {
-        const fs::path dir = p.parent_path();
-        std::error_code ec;
+        const std::string dir = pathParentDir(path);
         std::string firstPath;
         std::string secondPath;
-        for (const auto& entry : fs::directory_iterator(dir, ec)) {
-            if (!entry.is_regular_file(ec))
-                continue;
-            const std::string fn = toLowerCopy(entry.path().filename().string());
+        for (const auto& name : listRegularFilesInDir(dir)) {
+            const std::string fn = toLowerCopy(name);
             if (fn.find("first_a_28.mid") != std::string::npos)
-                firstPath = entry.path().string();
+                firstPath = pathJoin(dir, name);
             if (fn.find("second_a_28.mid") != std::string::npos)
-                secondPath = entry.path().string();
+                secondPath = pathJoin(dir, name);
         }
         if (!firstPath.empty() && !secondPath.empty())
             return loadFromMidPair(firstPath, secondPath, out);
@@ -784,23 +865,21 @@ bool VirusARomLoader::loadFromFile(const std::string& path, VirusARomImage& out)
 }
 
 std::string VirusARomLoader::findDefaultRomPath() {
-    namespace fs = std::filesystem;
-    std::vector<fs::path> searchDirs;
+    std::vector<std::string> searchDirs;
 
-    if (const char* up = std::getenv("USERPROFILE")) {
-        const fs::path home(up);
-        searchDirs.push_back(home / "Documents" / "Alan Marcero" / "OpenAM-VirusA" / "ROMs");
-        searchDirs.push_back(home / "Documents" / "OpenAM-VirusA" / "ROMs");
-        searchDirs.push_back(home / "Downloads");
-    }
-    if (const char* h = std::getenv("HOME")) {
-        const fs::path home(h);
-        searchDirs.push_back(home / "Documents" / "Alan Marcero" / "OpenAM-VirusA" / "ROMs");
-        searchDirs.push_back(home / "Documents" / "OpenAM-VirusA" / "ROMs");
-        searchDirs.push_back(home / "Downloads");
-    }
-    searchDirs.push_back(fs::current_path());
-    searchDirs.push_back(fs::current_path() / "roms");
+    auto addHomeDirs = [&searchDirs](const char* root) {
+        if (root == nullptr || root[0] == '\0')
+            return;
+        const std::string home(root);
+        searchDirs.push_back(pathJoin(pathJoin(pathJoin(home, "Documents"), "Alan Marcero"), pathJoin("OpenAM-VirusA", "ROMs")));
+        searchDirs.push_back(pathJoin(pathJoin(home, "Documents"), pathJoin("OpenAM-VirusA", "ROMs")));
+        searchDirs.push_back(pathJoin(home, "Downloads"));
+    };
+    addHomeDirs(std::getenv("USERPROFILE"));
+    addHomeDirs(std::getenv("HOME"));
+    const std::string cwd = currentWorkDir();
+    searchDirs.push_back(cwd);
+    searchDirs.push_back(pathJoin(cwd, "roms"));
 
     auto matchesVirusA = [](const std::string& name) {
         const std::string low = toLowerCopy(name);
@@ -814,17 +893,13 @@ std::string VirusARomLoader::findDefaultRomPath() {
     };
 
     for (const auto& dir : searchDirs) {
-        std::error_code ec;
-        if (!fs::exists(dir, ec) || !fs::is_directory(dir, ec))
-            continue;
-        for (const auto& entry : fs::directory_iterator(dir, ec)) {
-            if (!entry.is_regular_file(ec))
+        for (const auto& name : listRegularFilesInDir(dir)) {
+            if (!matchesVirusA(name))
                 continue;
-            if (!matchesVirusA(entry.path().filename().string()))
-                continue;
+            const std::string full = pathJoin(dir, name);
             VirusARomImage probe;
-            if (loadFromFile(entry.path().string(), probe) && probe.valid)
-                return entry.path().string();
+            if (loadFromFile(full, probe) && probe.valid)
+                return full;
         }
     }
     return {};

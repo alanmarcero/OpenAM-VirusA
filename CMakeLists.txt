@@ -9,6 +9,7 @@ if(APPLE)
 endif()
 if(MSVC)
     set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+    add_compile_definitions(NOMINMAX)
 endif()
 
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/VERSION")
@@ -150,6 +151,7 @@ if(OPENAMVIRUSA_BUILD_PLUGIN)
             virusa_core
             OpenAMVirusAFonts
             OpenAMVirusARoms
+            $<$<PLATFORM_ID:Linux>:atomic>
             juce::juce_audio_utils
             juce::juce_gui_extra
         PUBLIC
@@ -181,6 +183,7 @@ if(OPENAMVIRUSA_BUILD_PLUGIN)
             virusa_core
             OpenAMVirusAFonts
             OpenAMVirusARoms
+            $<$<PLATFORM_ID:Linux>:atomic>
             juce::juce_audio_utils
             juce::juce_gui_extra
             juce::juce_recommended_config_flags)
@@ -207,6 +210,7 @@ if(OPENAMVIRUSA_BUILD_PLUGIN)
             virusa_core
             OpenAMVirusAFonts
             OpenAMVirusARoms
+            $<$<PLATFORM_ID:Linux>:atomic>
             juce::juce_audio_utils
             juce::juce_gui_extra
             juce::juce_recommended_config_flags)
