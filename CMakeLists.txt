@@ -137,6 +137,14 @@ if(OPENAMVIRUSA_BUILD_PLUGIN)
         SOURCES ${VIRUSA_ROM_SOURCES})
     set_target_properties(OpenAMVirusARoms PROPERTIES POSITION_INDEPENDENT_CODE ON)
 
+    juce_add_binary_data(OpenAMVirusAPresets
+        NAMESPACE virusapresets
+        HEADER_NAME VirusAPresets.h
+        SOURCES
+            presets/Alan_M_VirusA_Bank_A_AllStars.syx
+            presets/Alan_M_VirusA_Bank_B_Moog_TI.syx)
+    set_target_properties(OpenAMVirusAPresets PROPERTIES POSITION_INDEPENDENT_CODE ON)
+
     set(OPENAMVIRUSA_PLUGIN_SOURCES
         src/PluginProcessor.cpp
         src/PluginEditor.cpp
@@ -168,6 +176,7 @@ if(OPENAMVIRUSA_BUILD_PLUGIN)
             virusa_core
             OpenAMVirusAFonts
             OpenAMVirusARoms
+            OpenAMVirusAPresets
             $<$<PLATFORM_ID:Linux>:atomic>
             juce::juce_audio_utils
             juce::juce_gui_extra
@@ -205,6 +214,7 @@ if(OPENAMVIRUSA_BUILD_PLUGIN)
 
     if(OPENAMVIRUSA_BUILD_TESTS)
         openam_virusa_add_console_tool(test_virusa_ui tests/test_virusa_ui.cpp)
+        target_link_libraries(test_virusa_ui PRIVATE OpenAMVirusAPresets)
         add_test(NAME test_virusa_ui COMMAND test_virusa_ui)
     endif()
 endif()

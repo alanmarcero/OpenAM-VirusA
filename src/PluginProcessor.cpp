@@ -6,6 +6,7 @@
 #if defined(OPENAM_VIRUSA_BUNDLED_ROM) && OPENAM_VIRUSA_BUNDLED_ROM
  #include "VirusARoms.h"
 #endif
+#include "VirusAPresets.h"
 
 #include <algorithm>
 #include <chrono>
@@ -133,6 +134,67 @@ std::string extractAsciiName(const uint8_t* ptr, size_t len) {
     if (out.empty())
         return "Init";
     return out;
+}
+
+constexpr size_t kSingleDumpBytes = 267u;
+constexpr int kSlotsPerBank = 128;
+
+struct BundledBankSpec {
+    const char* id;
+    const char* name;
+    const char* syxData;
+    int syxSize;
+    int bankIndex;
+};
+
+const std::array<BundledBankSpec, 2>& bundledBanks() noexcept {
+    // Negative bankIndex keeps bundled banks first in default order and outside hardware 0..4 dispatch.
+    static const std::array<BundledBankSpec, 2> kBanks = {{
+        {
+            "alan_m_all_stars",
+            "Alan M: All-Stars",
+            virusapresets::Alan_M_VirusA_Bank_A_AllStars_syx,
+            virusapresets::Alan_M_VirusA_Bank_A_AllStars_syxSize,
+            -2,
+        },
+        {
+            "alan_m_moog_ti",
+            "Alan M: Moog + TI",
+            virusapresets::Alan_M_VirusA_Bank_B_Moog_TI_syx,
+            virusapresets::Alan_M_VirusA_Bank_B_Moog_TI_syxSize,
+            -1,
+        },
+    }};
+    return kBanks;
+}
+
+const BundledBankSpec* findBundledBank(const juce::String& bankId) {
+    for (const auto& spec : bundledBanks()) {
+        if (bankId == spec.id)
+            return &spec;
+    }
+    return nullptr;
+}
+
+bool readBundledPatch(const BundledBankSpec& spec, int slot, uint8_t outPatch[256]) noexcept {
+    if (spec.syxData == nullptr || spec.syxSize <= 0 || slot < 0 || slot >= kSlotsPerBank)
+        return false;
+    const size_t offset = static_cast<size_t>(slot) * kSingleDumpBytes;
+    if (offset + kSingleDumpBytes > static_cast<size_t>(spec.syxSize))
+        return false;
+    uint8_t bank = 0;
+    uint8_t prog = 0;
+    const auto* frame = reinterpret_cast<const uint8_t*>(spec.syxData) + offset;
+    return parseSingleDumpSysex(frame, kSingleDumpBytes, bank, prog, outPatch);
+}
+
+bool decodeBundledBank(const BundledBankSpec& spec, std::vector<uint8_t>& outPayloads) {
+    outPayloads.assign(static_cast<size_t>(kSlotsPerBank) * 256u, 0u);
+    for (int p = 0; p < kSlotsPerBank; ++p) {
+        if (!readBundledPatch(spec, p, outPayloads.data() + static_cast<size_t>(p) * 256u))
+            return false;
+    }
+    return true;
 }
 
 float* safeWritePtr(juce::AudioBuffer<float>& buf, int chIdx) noexcept {
@@ -302,9 +364,12 @@ OpenVirusAProcessor::OpenVirusAProcessor()
 
     // installBootedBoard already applies turboMidi, publishes a snapshot, syncs APVTS, and rebuilds banks.
     if (!loadInitialRom()) {
-        std::lock_guard<std::mutex> lk(boardMutex_);
-        board_.setTurboMidi(extSettings_.rt.turboMidi);
-        publishSnapshotLocked();
+        {
+            std::lock_guard<std::mutex> lk(boardMutex_);
+            board_.setTurboMidi(extSettings_.rt.turboMidi);
+            publishSnapshotLocked();
+        }
+        rebuildPatchManagerBanks();
     }
 
     lastSavedBlock_ = captureSingleEditBlock();
@@ -2308,9 +2373,6 @@ void OpenVirusAProcessor::rebuildPatchManagerBanks() {
             std::memcpy(romD.data(), board_.rom.flash.data() + 0x58000, 32768);
         }
     }
-    if (!valid)
-        return;
-
     std::vector<suite::BankRecord> banks;
     auto buildSingleBank = [&](const char* id, const char* name, int idx, suite::BankKind kind,
                                bool ro, const std::vector<uint8_t>& buf) {
@@ -2338,6 +2400,16 @@ void OpenVirusAProcessor::rebuildPatchManagerBanks() {
         }
         banks.push_back(std::move(br));
     };
+
+    std::vector<uint8_t> bundledBuf;
+    for (const auto& spec : bundledBanks()) {
+        if (decodeBundledBank(spec, bundledBuf))
+            buildSingleBank(spec.id, spec.name, spec.bankIndex, suite::BankKind::Factory, true, bundledBuf);
+    }
+    if (!valid) {
+        patchManager_.setBanks(std::move(banks));
+        return;
+    }
 
     buildSingleBank("ram_a", "Bank A (RAM)", 0, suite::BankKind::HardwareRom, false, ramA);
     buildSingleBank("ram_b", "Bank B (RAM)", 1, suite::BankKind::HardwareRom, false, ramB);
@@ -2413,6 +2485,23 @@ void OpenVirusAProcessor::rebuildPatchManagerBanks() {
 }
 
 bool OpenVirusAProcessor::loadPatchRecord(const suite::PatchRecord& rec) {
+    if (const auto* bundled = findBundledBank(rec.bankId)) {
+        if (!getUiSnapshot().booted) {
+            setToastMessage("Load a ROM before loading a preset");
+            return false;
+        }
+        uint8_t patch[256]{};
+        if (!readBundledPatch(*bundled, rec.slotIndex, patch))
+            return false;
+        // Write to the live edit buffer (bank=0x00) rather than importSysexFromFile so RAM A/B stay untouched.
+        applySingleEditBlock(juce::MemoryBlock(patch, sizeof(patch)), true);
+        patchManager_.recordRecent(rec.uri);
+        lastSavedBlock_ = captureSingleEditBlock();
+        pushUndoSnapshot("load");
+        patchDirty_.store(false, std::memory_order_relaxed);
+        setToastMessage("Loaded " + juce::String(extractAsciiName(patch + 240, 10)));
+        return true;
+    }
     if (rec.sourceFile.existsAsFile()) {
         const bool ok = importSysexFromFile(rec.sourceFile);
         if (ok) {
