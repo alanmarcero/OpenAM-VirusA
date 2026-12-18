@@ -298,6 +298,10 @@ private:
     void setToastLocked(const char* msg) noexcept;
     void emitMidiClockLocked(int numSamples, double bpm, bool playing);
     void applyMasterVolumeFromSettings();
+    int totalLatencySamples(suite::SafetyLimiter::Mode mode) const noexcept {
+        return boardLatencySamples_.load(std::memory_order_relaxed) +
+               suite::SafetyLimiter::latencyForMode(mode);
+    }
 
     juce::MemoryBlock captureSingleEditBlock() const;
     void applySingleEditBlock(const juce::MemoryBlock& mb, bool preserveLocked);
@@ -355,6 +359,40 @@ private:
     std::vector<float> auxScratchR2_;
     std::vector<float> auxScratchL3_;
     std::vector<float> auxScratchR3_;
+    struct AuxDelayLine {
+        std::array<float, suite::SafetyLimiter::kRingSize> ringL{};
+        std::array<float, suite::SafetyLimiter::kRingSize> ringR{};
+        int pos = 0;
+
+        void reset() noexcept {
+            ringL.fill(0.0f);
+            ringR.fill(0.0f);
+            pos = 0;
+        }
+
+        void process(float* left, float* right, int numSamples) noexcept {
+            if (left == nullptr && right == nullptr)
+                return;
+            for (int i = 0; i < numSamples; ++i) {
+                const auto w = static_cast<size_t>(pos);
+                const auto r = static_cast<size_t>((pos - suite::SafetyLimiter::kLookaheadSamples) &
+                                                   suite::SafetyLimiter::kRingMask);
+                if (left != nullptr) {
+                    ringL[w] = left[i];
+                    left[i] = ringL[r];
+                }
+                if (right != nullptr) {
+                    ringR[w] = right[i];
+                    right[i] = ringR[r];
+                }
+                pos = (pos + 1) & suite::SafetyLimiter::kRingMask;
+            }
+        }
+    };
+    AuxDelayLine auxDelay2_{};
+    AuxDelayLine auxDelay3_{};
+    bool auxDelayWasLookahead_ = false;
+    std::atomic<int> boardLatencySamples_{ 0 };
     double hostSampleRate_ = 48000.0;
     bool hostWasPlaying_ = false;
     double midiClockPhase_ = 0.0;

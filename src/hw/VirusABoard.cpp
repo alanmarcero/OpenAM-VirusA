@@ -12,13 +12,37 @@ namespace virusa {
 
 namespace {
 
-inline float catmullRom(float y0, float y1, float y2, float y3, float t) {
-    const float t2 = t * t;
-    const float t3 = t2 * t;
-    return 0.5f * ((2.0f * y1) +
-                   (-y0 + y2) * t +
-                   (2.0f * y0 - 5.0f * y1 + 4.0f * y2 - y3) * t2 +
-                   (-y0 + 3.0f * y1 - 3.0f * y2 + y3) * t3);
+constexpr double kPi = 3.14159265358979323846;
+constexpr double kKaiserBeta = 8.0;          // ~85-100 dB stopband attenuation
+constexpr double kCs4390PassRatio = 0.4535;  // 21,258 Hz @ 46,875 Hz native Fs
+constexpr int kHighRateOutTaps = 64;         // hostSR >= 46,875 Hz
+constexpr int kLowRateOutTaps = 96;          // hostSR < 46,875 Hz (tighter transition for 44.1 kHz)
+constexpr int kMinExtTaps = 64;
+constexpr int kMaxExtTaps = 256;
+
+double besselI0(double x) noexcept {
+    double sum = 1.0;
+    double term = 1.0;
+    const double half = 0.5 * x;
+    for (int k = 1; k < 40; ++k) {
+        const double r = half / static_cast<double>(k);
+        term *= r * r;
+        sum += term;
+        if (term < 1e-16 * sum)
+            break;
+    }
+    return sum;
+}
+
+double sincPi(double x) noexcept {
+    if (std::abs(x) < 1e-12)
+        return 1.0;
+    const double px = kPi * x;
+    return std::sin(px) / px;
+}
+
+inline float sanitizeExt(float x) noexcept {
+    return std::isfinite(x) ? x : 0.0f;
 }
 
 inline int32_t floatToInt24(float s) noexcept {
@@ -62,6 +86,85 @@ inline float flushDenormal(float x) noexcept {
 }
 
 } // namespace
+
+void VirusABoard::PolyphaseFir::configure(int numTaps, double fcNorm, double beta, double fracSign) {
+    taps = std::max(0, numTaps);
+    if (taps <= 0) {
+        table.clear();
+        return;
+    }
+    const int rows = kPhases + 1; // Extra endpoint row eliminates wrap branch during linear phase interp
+    table.assign(static_cast<size_t>(rows) * static_cast<size_t>(taps), 0.0f);
+    const double denom = besselI0(beta);
+    const double mid = 0.5 * static_cast<double>(taps - 1);
+    const double invSpan = (taps > 1) ? (2.0 / static_cast<double>(taps - 1)) : 0.0;
+    const double twoFc = 2.0 * fcNorm;
+    std::vector<double> row(static_cast<size_t>(taps), 0.0);
+
+    for (int p = 0; p < rows; ++p) {
+        const double frac = static_cast<double>(p) / static_cast<double>(kPhases);
+        double sum = 0.0;
+        for (int k = 0; k < taps; ++k) {
+            const double d = (mid - static_cast<double>(k)) + fracSign * frac;
+            const double u = (static_cast<double>(k) - fracSign * frac) * invSpan - 1.0;
+            const double w = (std::abs(u) >= 1.0) ? 0.0 : (besselI0(beta * std::sqrt(1.0 - u * u)) / denom);
+            const double c = twoFc * sincPi(twoFc * d) * w;
+            row[static_cast<size_t>(k)] = c;
+            sum += c;
+        }
+        const double invSum = (std::abs(sum) > 1e-12) ? (1.0 / sum) : 1.0;
+        float* dst = table.data() + static_cast<size_t>(p) * static_cast<size_t>(taps);
+        for (int k = 0; k < taps; ++k)
+            dst[k] = static_cast<float>(row[static_cast<size_t>(k)] * invSum);
+    }
+}
+
+float VirusABoard::PolyphaseFir::eval(const float* histAtPos, float frac01) const noexcept {
+    if (histAtPos == nullptr || taps <= 0 || table.empty())
+        return 0.0f;
+    const float f = std::clamp(frac01, 0.0f, 1.0f) * static_cast<float>(kPhases);
+    const int p0 = std::min(kPhases - 1, static_cast<int>(f));
+    const float alpha = f - static_cast<float>(p0);
+    const float* r0 = table.data() + static_cast<size_t>(p0) * static_cast<size_t>(taps);
+    const float* r1 = r0 + static_cast<size_t>(taps);
+    float acc0 = 0.0f;
+    float acc1 = 0.0f;
+    for (int k = 0; k < taps; ++k) {
+        const float s = histAtPos[k];
+        acc0 += r0[k] * s;
+        acc1 += r1[k] * s;
+    }
+    return acc0 + (acc1 - acc0) * alpha;
+}
+
+void VirusABoard::FirHistory::configure(int numChannels, int numTaps) {
+    channels = std::max(0, numChannels);
+    taps = std::max(0, numTaps);
+    pos = 0;
+    data.assign(static_cast<size_t>(channels) * static_cast<size_t>(taps) * 2u, 0.0f);
+}
+
+void VirusABoard::FirHistory::clear() noexcept {
+    pos = 0;
+    std::fill(data.begin(), data.end(), 0.0f);
+}
+
+void VirusABoard::FirHistory::advance() noexcept {
+    if (taps <= 0)
+        return;
+    pos = (pos == 0) ? (taps - 1) : (pos - 1);
+}
+
+void VirusABoard::FirHistory::writeNewest(int ch, float value) noexcept {
+    const size_t base = static_cast<size_t>(ch) * static_cast<size_t>(taps) * 2u;
+    data[base + static_cast<size_t>(pos)] = value;
+    data[base + static_cast<size_t>(pos + taps)] = value;
+}
+
+const float* VirusABoard::FirHistory::readPtr(int ch) const noexcept {
+    const size_t base = static_cast<size_t>(ch) * static_cast<size_t>(taps) * 2u;
+    return data.data() + base + static_cast<size_t>(pos);
+}
 
 std::string VirusABoard::LcdState::line(int row) const {
     char buf[17]{};
@@ -296,8 +399,8 @@ void VirusABoard::reset(bool preserveNvram) {
     mcuFracRem_ = 0;
     mcuOvershoot_ = 0;
     hi08Touched_ = false;
-    std::memset(hist_, 0, sizeof(hist_));
-    std::memset(reconState_, 0, sizeof(reconState_));
+    outHist_.clear();
+    extHist_.clear();
     booted_ = false;
 }
 
@@ -305,25 +408,37 @@ void VirusABoard::setHostSampleRate(double sampleRate) {
     hostSampleRate_ = (sampleRate > 8000.0 && std::isfinite(sampleRate)) ? sampleRate : 48000.0;
     resampleStep_ = kNativeSampleRate / hostSampleRate_;
     unityRate_ = (std::abs(hostSampleRate_ - kNativeSampleRate) <= 1.0);
-    reconEnabled_ = (hostSampleRate_ < kNativeSampleRate - 1.0);
-    std::memset(reconState_, 0, sizeof(reconState_));
-    if (reconEnabled_) {
-        constexpr double kPi = 3.14159265358979323846;
-        constexpr double kQ[2] = { 0.5411961001461970, 1.3065629648763766 }; // 4th-order Butterworth
-        const double fc = std::clamp(0.45 * hostSampleRate_, 1000.0, 0.48 * kNativeSampleRate);
-        const double w0 = 2.0 * kPi * fc / kNativeSampleRate;
-        const double cw = std::cos(w0);
-        const double sw = std::sin(w0);
-        for (int s = 0; s < 2; ++s) {
-            const double alpha = sw / (2.0 * kQ[s]);
-            const double invA0 = 1.0 / (1.0 + alpha);
-            reconCoeff_[s].b0 = static_cast<float>(0.5 * (1.0 - cw) * invA0);
-            reconCoeff_[s].b1 = static_cast<float>((1.0 - cw) * invA0);
-            reconCoeff_[s].b2 = reconCoeff_[s].b0;
-            reconCoeff_[s].a1 = static_cast<float>(-2.0 * cw * invA0);
-            reconCoeff_[s].a2 = static_cast<float>((1.0 - alpha) * invA0);
-        }
+    extDecimEnabled_ = (hostSampleRate_ > kNativeSampleRate + 1.0);
+    if (unityRate_) {
+        outFir_.configure(0, 0.0, kKaiserBeta, -1.0);
+        outHist_.configure(0, 0);
+        extFir_.configure(0, 0.0, kKaiserBeta, 1.0);
+        extHist_.configure(0, 0);
+        outLatencySamples_ = 0;
+        return;
     }
+
+    const int outTaps = (hostSampleRate_ < kNativeSampleRate) ? kLowRateOutTaps : kHighRateOutTaps;
+    const double maxPassHz = kCs4390PassRatio * kNativeSampleRate;
+    // Below native Fs, place stopband edge at host Nyquist using 96-tap Kaiser half-transition (~1.3 kHz).
+    const double outFcHz = (hostSampleRate_ < kNativeSampleRate)
+                               ? std::clamp(std::min(maxPassHz, 0.5 * hostSampleRate_ - 0.0277 * kNativeSampleRate),
+                                            1000.0, maxPassHz)
+                               : maxPassHz;
+    outFir_.configure(outTaps, outFcHz / kNativeSampleRate, kKaiserBeta, -1.0);
+    outHist_.configure(6, outTaps);
+    outLatencySamples_ = static_cast<int>(std::lround(0.5 * static_cast<double>(outTaps - 1) *
+                                                      hostSampleRate_ / kNativeSampleRate));
+
+    if (extDecimEnabled_) {
+        const double ratio = hostSampleRate_ / kNativeSampleRate;
+        const int extTaps = std::clamp(static_cast<int>(std::ceil(32.0 * ratio)) * 2, kMinExtTaps, kMaxExtTaps);
+        extFir_.configure(extTaps, maxPassHz / hostSampleRate_, kKaiserBeta, 1.0);
+        extHist_.configure(2, extTaps);
+        return;
+    }
+    extFir_.configure(0, 0.0, kKaiserBeta, 1.0);
+    extHist_.configure(0, 0);
 }
 
 void VirusABoard::setPotRaw(int potIdx, uint8_t value0to255) {
@@ -449,8 +564,8 @@ void VirusABoard::copyStateFrom(const VirusABoard& src) {
     resamplePhase_ = src.resamplePhase_;
     mcuFracRem_ = src.mcuFracRem_;
     mcuOvershoot_ = src.mcuOvershoot_;
-    std::memcpy(hist_, src.hist_, sizeof(hist_));
-    std::memcpy(reconState_, src.reconState_, sizeof(reconState_));
+    outHist_ = src.outHist_;
+    extHist_ = src.extHist_;
     booted_ = src.booted_;
     pots_ = src.pots_;
     switchRows_ = src.switchRows_;
@@ -528,59 +643,50 @@ void VirusABoard::renderHostBlock(float* out1L, float* out1R,
             const int32_t inR = extInR ? floatToInt24(extInR[i]) : 0;
             float frame[6]{};
             stepOneNativeFrame(inL, inR, frame);
-            for (int c = 0; c < 6; ++c) {
-                const float v = flushDenormal(frame[c]);
-                hist_[c][0] = hist_[c][1];
-                hist_[c][1] = hist_[c][2];
-                hist_[c][2] = hist_[c][3];
-                hist_[c][3] = v;
-            }
-            if (out1L) out1L[i] = hist_[0][3];
-            if (out1R) out1R[i] = hist_[1][3];
-            if (out2L) out2L[i] = hist_[2][3];
-            if (out2R) out2R[i] = hist_[3][3];
-            if (out3L) out3L[i] = hist_[4][3];
-            if (out3R) out3R[i] = hist_[5][3];
+            if (out1L) out1L[i] = flushDenormal(frame[0]);
+            if (out1R) out1R[i] = flushDenormal(frame[1]);
+            if (out2L) out2L[i] = flushDenormal(frame[2]);
+            if (out2R) out2R[i] = flushDenormal(frame[3]);
+            if (out3L) out3L[i] = flushDenormal(frame[4]);
+            if (out3R) out3R[i] = flushDenormal(frame[5]);
         }
         return;
     }
 
-    const bool doRecon = reconEnabled_;
+    float* const outs[6] = { out1L, out1R, out2L, out2R, out3L, out3R };
+    const bool useExtDecim = extDecimEnabled_ && (extInL != nullptr || extInR != nullptr);
     for (int i = 0; i < numSamples; ++i) {
-        const int32_t inL = extInL ? floatToInt24(extInL[i]) : 0;
-        const int32_t inR = extInR ? floatToInt24(extInR[i]) : 0;
+        if (useExtDecim) {
+            extHist_.advance();
+            extHist_.writeNewest(0, extInL ? sanitizeExt(extInL[i]) : 0.0f);
+            extHist_.writeNewest(1, extInR ? sanitizeExt(extInR[i]) : 0.0f);
+        }
 
         resamplePhase_ += resampleStep_;
         while (resamplePhase_ >= 1.0) {
             resamplePhase_ -= 1.0;
+            int32_t inL = 0;
+            int32_t inR = 0;
+            if (useExtDecim) {
+                const float extFrac = std::clamp(static_cast<float>(resamplePhase_ / resampleStep_), 0.0f, 1.0f);
+                if (extInL) inL = floatToInt24(flushDenormal(extFir_.eval(extHist_.readPtr(0), extFrac)));
+                if (extInR) inR = floatToInt24(flushDenormal(extFir_.eval(extHist_.readPtr(1), extFrac)));
+            } else {
+                inL = extInL ? floatToInt24(extInL[i]) : 0;
+                inR = extInR ? floatToInt24(extInR[i]) : 0;
+            }
             float frame[6]{};
             stepOneNativeFrame(inL, inR, frame);
-            for (int c = 0; c < 6; ++c) {
-                float v = frame[c];
-                if (doRecon) {
-                    for (int s = 0; s < 2; ++s) {
-                        const auto& cf = reconCoeff_[s];
-                        auto& st = reconState_[c][s];
-                        const float y = cf.b0 * v + st.z1;
-                        st.z1 = flushDenormal(cf.b1 * v - cf.a1 * y + st.z2);
-                        st.z2 = flushDenormal(cf.b2 * v - cf.a2 * y);
-                        v = y;
-                    }
-                }
-                hist_[c][0] = hist_[c][1];
-                hist_[c][1] = hist_[c][2];
-                hist_[c][2] = hist_[c][3];
-                hist_[c][3] = flushDenormal(v);
-            }
+            outHist_.advance();
+            for (int c = 0; c < 6; ++c)
+                outHist_.writeNewest(c, flushDenormal(frame[c]));
         }
 
         const float frac = static_cast<float>(resamplePhase_);
-        if (out1L) out1L[i] = flushDenormal(catmullRom(hist_[0][0], hist_[0][1], hist_[0][2], hist_[0][3], frac));
-        if (out1R) out1R[i] = flushDenormal(catmullRom(hist_[1][0], hist_[1][1], hist_[1][2], hist_[1][3], frac));
-        if (out2L) out2L[i] = flushDenormal(catmullRom(hist_[2][0], hist_[2][1], hist_[2][2], hist_[2][3], frac));
-        if (out2R) out2R[i] = flushDenormal(catmullRom(hist_[3][0], hist_[3][1], hist_[3][2], hist_[3][3], frac));
-        if (out3L) out3L[i] = flushDenormal(catmullRom(hist_[4][0], hist_[4][1], hist_[4][2], hist_[4][3], frac));
-        if (out3R) out3R[i] = flushDenormal(catmullRom(hist_[5][0], hist_[5][1], hist_[5][2], hist_[5][3], frac));
+        for (int c = 0; c < 6; ++c) {
+            if (outs[c] != nullptr)
+                outs[c][i] = flushDenormal(outFir_.eval(outHist_.readPtr(c), frac));
+        }
     }
 }
 

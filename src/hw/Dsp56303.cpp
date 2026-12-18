@@ -399,6 +399,7 @@ void Dsp56303::clockEssi0Slot(bool isLeft, int32_t extInSample) {
     }
     if (essi0.crb & (7u << 14)) { // TE0/TE1/TE2 enabled
         essi0.tde = true;
+        essi0.txWrittenMask = 0;
         if (essi0.crb & (1u << 18)) // TIE enabled
             essi0.txIrqPending = true;
     }
@@ -749,9 +750,22 @@ VA_COLD_ABI void Dsp56303::writePeriph(uint32_t addr, uint32_t val) {
     if (addr == 0xFFFFB5u) { essi0.cra = val; return; }
     if (addr == 0xFFFFB6u) { essi0.crb = val; return; }
     if (addr == 0xFFFFB9u) { essi0.tsr = val; return; }
-    if (addr == 0xFFFFBAu) { essi0.tx2 = val; ++essi0.txWriteCount; return; }
-    if (addr == 0xFFFFBBu) { essi0.tx1 = val; ++essi0.txWriteCount; return; }
-    if (addr == 0xFFFFBCu) { essi0.tx0 = val; essi0.tde = false; ++essi0.txWriteCount; return; }
+    auto markEssi0TxWritten = [&](uint8_t txBit) {
+        ++essi0.txWriteCount;
+        essi0.txWrittenMask |= txBit;
+        // DSP56303UM SSISR.TDE clears once all CRB[16:14]-enabled transmitters (TE0/TE1/TE2) are written.
+        const uint8_t enabledMask = static_cast<uint8_t>(
+            ((essi0.crb >> 16) & 1u) |
+            (((essi0.crb >> 15) & 1u) << 1) |
+            (((essi0.crb >> 14) & 1u) << 2));
+        if (enabledMask != 0u && (essi0.txWrittenMask & enabledMask) == enabledMask) {
+            essi0.tde = false;
+            essi0.txIrqPending = false;
+        }
+    };
+    if (addr == 0xFFFFBAu) { essi0.tx2 = val; markEssi0TxWritten(0x04u); return; }
+    if (addr == 0xFFFFBBu) { essi0.tx1 = val; markEssi0TxWritten(0x02u); return; }
+    if (addr == 0xFFFFBCu) { essi0.tx0 = val; markEssi0TxWritten(0x01u); return; }
     if (addr == 0xFFFFBDu) { essi0.pdrc = val; return; }
     if (addr == 0xFFFFBEu) { essi0.prrc = val; return; }
     if (addr == 0xFFFFBFu) { essi0.pcrc = val; return; }

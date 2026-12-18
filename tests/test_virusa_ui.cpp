@@ -1347,6 +1347,190 @@ int main() {
                 check(initZero && m1Ok && extBlockedOk && m2Ok && slowOk && cancelOk,
                       "UI Multi PC selects M1/M2 (turbo & slow) and restores PageC #86=0; external PC honors 0 and external #86 cancels restore");
             }
+
+            // VIRUSA-01 & VIRUSA-03: Multi-out Lookahead 64-sample PDC alignment & Master Volume OUT 1-only scoping.
+            {
+                auto captureMultiRun = [&](double sr, uint8_t outSel, bool lookaheadOn,
+                                           float masterNorm, bool monoOut2,
+                                           int& outLat, int& outFirstNz, float& outPeak,
+                                           std::vector<float>& outCap) {
+                    auto p = std::make_unique<OpenVirusAProcessor>();
+                    auto layout = p->getBusesLayout();
+                    layout.outputBuses.getReference(0) = juce::AudioChannelSet::stereo();
+                    layout.outputBuses.getReference(1) = monoOut2 ? juce::AudioChannelSet::mono()
+                                                                  : juce::AudioChannelSet::stereo();
+                    layout.outputBuses.getReference(2) = juce::AudioChannelSet::stereo();
+                    p->setBusesLayout(layout);
+
+                    auto pe = p->getExtendedSettings();
+                    pe.rt.turboMidi = true;
+                    pe.rt.zeroLatencyMode = !lookaheadOn;
+                    pe.rt.limiterMode = static_cast<int>(lookaheadOn ? suite::SafetyLimiter::Mode::Lookahead
+                                                                     : suite::SafetyLimiter::Mode::Off);
+                    pe.rt.limiterCeilingDb = 0.0f;
+                    pe.rt.postFx.enabled = false;
+                    p->applyExtendedSettings(pe);
+
+                    if (auto* mp = p->apvts().getParameter("master_volume"))
+                        mp->setValueNotifyingHost(masterNorm);
+
+                    constexpr int kB = 128;
+                    p->prepareToPlay(sr, kB);
+                    outLat = p->getLatencySamples();
+
+                    const int totalCh = p->getTotalNumOutputChannels();
+                    const int busIdx = (outSel == 1u) ? 0 : (outSel == 4u ? 1 : 2);
+                    const int probeCh = p->getChannelIndexInProcessBlockBuffer(false, busIdx, 0);
+
+                    auto runBlocks = [&](int ms, const juce::MidiBuffer* firstIn, std::vector<float>* capture) {
+                        const int blocks = std::max(1, static_cast<int>(std::ceil((sr * double(ms) / 1000.0) / double(kB))));
+                        juce::AudioBuffer<float> buf(totalCh, kB);
+                        juce::MidiBuffer midi;
+                        for (int b = 0; b < blocks; ++b) {
+                            buf.clear();
+                            midi.clear();
+                            if (b == 0 && firstIn != nullptr)
+                                midi.addEvents(*firstIn, 0, -1, 0);
+                            p->processBlock(buf, midi);
+                            if (capture == nullptr || probeCh < 0 || probeCh >= totalCh)
+                                continue;
+                            const float* ptr = buf.getReadPointer(probeCh);
+                            capture->insert(capture->end(), ptr, ptr + kB);
+                        }
+                    };
+
+                    const auto toMulti = makeParamSysex(SysExPage::PageC, 0x00u, 0x7Au, 0x02u);
+                    juce::MidiBuffer m1;
+                    m1.addEvent(toMulti.data(), static_cast<int>(toMulti.size()), 0);
+                    runBlocks(500, &m1, nullptr);
+
+                    const auto route = makeParamSysex(SysExPage::PageC, 0x00u, 41u, outSel);
+                    juce::MidiBuffer m2;
+                    m2.addEvent(route.data(), static_cast<int>(route.size()), 0);
+                    runBlocks(150, &m2, nullptr);
+
+                    juce::MidiBuffer note;
+                    note.addEvent(juce::MidiMessage::noteOn(1, 60, static_cast<uint8_t>(110)), 0);
+                    outCap.clear();
+                    runBlocks(200, &note, &outCap);
+
+                    outFirstNz = -1;
+                    outPeak = 0.0f;
+                    for (int i = 0; i < static_cast<int>(outCap.size()); ++i) {
+                        const float v = std::abs(outCap[static_cast<size_t>(i)]);
+                        if (outFirstNz < 0 && v > 1e-4f)
+                            outFirstNz = i;
+                        outPeak = std::max(outPeak, v);
+                    }
+                };
+                auto isExactShift64 = [](const std::vector<float>& offBuf, const std::vector<float>& onBuf) {
+                    if (offBuf.size() <= 64u || onBuf.size() != offBuf.size())
+                        return false;
+                    for (size_t i = 0; i < 64u; ++i) {
+                        if (onBuf[i] != 0.0f)
+                            return false;
+                    }
+                    for (size_t i = 0; i + 64u < offBuf.size(); ++i) {
+                        if (std::abs(onBuf[i + 64u] - offBuf[i]) > 1e-6f)
+                            return false;
+                    }
+                    return true;
+                };
+
+                bool pdcOk = true;
+                for (double sr : { 44100.0, 48000.0, 96000.0 }) {
+                    int latOff = 0, latOn1 = 0, latOn2 = 0, latOn3 = 0, latMono = 0;
+                    int nzOff1 = -1, nzOff2 = -1, nzOff3 = -1;
+                    int nzOn1 = -1, nzOn2 = -1, nzOn3 = -1, nzMono = -1;
+                    float pk = 0.0f;
+                    std::vector<float> off1, off2, off3, on1, on2, on3, onMono;
+                    captureMultiRun(sr, 1u, false, 1.0f, false, latOff, nzOff1, pk, off1);
+                    captureMultiRun(sr, 4u, false, 1.0f, false, latOff, nzOff2, pk, off2);
+                    captureMultiRun(sr, 7u, false, 1.0f, false, latOff, nzOff3, pk, off3);
+                    captureMultiRun(sr, 1u, true,  1.0f, false, latOn1, nzOn1, pk, on1);
+                    captureMultiRun(sr, 4u, true,  1.0f, false, latOn2, nzOn2, pk, on2);
+                    captureMultiRun(sr, 7u, true,  1.0f, false, latOn3, nzOn3, pk, on3);
+                    captureMultiRun(sr, 4u, true,  1.0f, true,  latMono, nzMono, pk, onMono);
+                    const bool rateOk = (latOn1 == latOff + 64 && latOn2 == latOn1 && latOn3 == latOn1 &&
+                                         latMono == latOn1 &&
+                                         nzOff1 >= 0 && nzOff2 >= 0 && nzOff3 == nzOff2 &&
+                                         nzOn1 == nzOff1 + 64 && nzOn2 == nzOff2 + 64 &&
+                                         nzOn3 == nzOff3 + 64 && nzMono == nzOn2 &&
+                                         isExactShift64(off1, on1) && isExactShift64(off2, on2) &&
+                                         isExactShift64(off3, on3) && isExactShift64(off2, onMono));
+                    if (!rateOk)
+                        pdcOk = false;
+                }
+
+                // Toggling Lookahead Off->On and calling reset() must leave zero stale aux ring samples.
+                {
+                    auto p = std::make_unique<OpenVirusAProcessor>();
+                    auto layout = p->getBusesLayout();
+                    layout.outputBuses.getReference(0) = juce::AudioChannelSet::stereo();
+                    layout.outputBuses.getReference(1) = juce::AudioChannelSet::stereo();
+                    layout.outputBuses.getReference(2) = juce::AudioChannelSet::stereo();
+                    p->setBusesLayout(layout);
+                    auto pe = p->getExtendedSettings();
+                    pe.rt.turboMidi = true;
+                    pe.rt.zeroLatencyMode = false;
+                    pe.rt.limiterMode = static_cast<int>(suite::SafetyLimiter::Mode::Lookahead);
+                    pe.rt.limiterCeilingDb = 0.0f;
+                    pe.rt.postFx.enabled = false;
+                    p->applyExtendedSettings(pe);
+                    p->prepareToPlay(48000.0, 128);
+                    const int totalCh = p->getTotalNumOutputChannels();
+                    const int ch2L = p->getChannelIndexInProcessBlockBuffer(false, 1, 0);
+                    juce::AudioBuffer<float> buf(totalCh, 128);
+                    juce::MidiBuffer midi;
+                    const auto toMulti = makeParamSysex(SysExPage::PageC, 0x00u, 0x7Au, 0x02u);
+                    midi.addEvent(toMulti.data(), static_cast<int>(toMulti.size()), 0);
+                    p->processBlock(buf, midi);
+                    for (int b = 0; b < 200; ++b) { buf.clear(); midi.clear(); p->processBlock(buf, midi); }
+                    const auto route = makeParamSysex(SysExPage::PageC, 0x00u, 41u, 4u);
+                    buf.clear(); midi.clear(); midi.addEvent(route.data(), static_cast<int>(route.size()), 0); p->processBlock(buf, midi);
+                    for (int b = 0; b < 60; ++b) { buf.clear(); midi.clear(); p->processBlock(buf, midi); }
+                    buf.clear(); midi.clear(); midi.addEvent(juce::MidiMessage::noteOn(1, 60, uint8_t(110)), 0); p->processBlock(buf, midi);
+                    for (int b = 0; b < 20; ++b) { buf.clear(); midi.clear(); p->processBlock(buf, midi); }
+
+                    // Toggle Lookahead Off -> On and reset() -> next 64 samples on OUT 2 must be silent (cleared ring).
+                    pe.rt.zeroLatencyMode = true;
+                    pe.rt.limiterMode = static_cast<int>(suite::SafetyLimiter::Mode::Off);
+                    p->applyExtendedSettings(pe);
+                    buf.clear(); midi.clear(); p->processBlock(buf, midi);
+                    pe.rt.zeroLatencyMode = false;
+                    pe.rt.limiterMode = static_cast<int>(suite::SafetyLimiter::Mode::Lookahead);
+                    p->applyExtendedSettings(pe);
+                    p->reset();
+                    buf.clear(); midi.clear(); p->processBlock(buf, midi);
+                    float stalePk = 0.0f;
+                    for (int s = 0; s < 64; ++s)
+                        stalePk = std::max(stalePk, std::abs(buf.getSample(ch2L, s)));
+                    pdcOk = pdcOk && (stalePk == 0.0f);
+                }
+                check(pdcOk, "Multi-out OUT 1/2/3 (incl. mono OUT 2) align with exact +64-sample Lookahead PDC at 44.1/48/96 kHz");
+
+                // VIRUSA-03: master_volume affects OUT 1 only; OUT 2 and OUT 3 keep constant nominal level.
+                // (OS 2.80 Multi Part 1 itself outputs OUT 1 ~12 dB below direct OUT 2/3, so assert scaling invariance.)
+                int dummyLat = 0, dummyNz = -1;
+                float o1Zero = 0.0f, o1Nom = 0.0f, o1Full = 0.0f;
+                float o2Zero = 0.0f, o2Nom = 0.0f, o2Full = 0.0f;
+                float o3Zero = 0.0f, o3Nom = 0.0f, o3Full = 0.0f;
+                std::vector<float> tmp;
+                captureMultiRun(48000.0, 1u, false, 0.0f,  false, dummyLat, dummyNz, o1Zero, tmp);
+                captureMultiRun(48000.0, 1u, false, 0.88f, false, dummyLat, dummyNz, o1Nom,  tmp);
+                captureMultiRun(48000.0, 1u, false, 1.0f,  false, dummyLat, dummyNz, o1Full, tmp);
+                captureMultiRun(48000.0, 4u, false, 0.0f,  false, dummyLat, dummyNz, o2Zero, tmp);
+                captureMultiRun(48000.0, 4u, false, 0.88f, false, dummyLat, dummyNz, o2Nom,  tmp);
+                captureMultiRun(48000.0, 4u, false, 1.0f,  false, dummyLat, dummyNz, o2Full, tmp);
+                captureMultiRun(48000.0, 7u, false, 0.0f,  false, dummyLat, dummyNz, o3Zero, tmp);
+                captureMultiRun(48000.0, 7u, false, 0.88f, false, dummyLat, dummyNz, o3Nom,  tmp);
+                captureMultiRun(48000.0, 7u, false, 1.0f,  false, dummyLat, dummyNz, o3Full, tmp);
+                check(o1Zero == 0.0f && o1Full > 0.05f && std::abs((o1Nom / o1Full) - 0.88f) < 1e-3f &&
+                          o2Zero > 0.05f && std::abs(o2Zero - o2Nom) < 1e-5f && std::abs(o2Full - o2Nom) < 1e-5f &&
+                          o3Zero > 0.05f && std::abs(o3Zero - o3Nom) < 1e-5f && std::abs(o3Full - o3Nom) < 1e-5f &&
+                          std::abs(o2Full - o3Full) < 1e-5f,
+                      "Panel master_volume scales OUT 1 only while OUT 2 and OUT 3 stay at nominal level");
+            }
         }
     }
 

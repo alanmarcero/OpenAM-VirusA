@@ -18,12 +18,36 @@ namespace virusa {
 // Siemens SAB 80C535-N (12 MHz) + Motorola DSP56303 (66 MHz) + 512 KB AM29F040 Flash
 // + 32 KB system RAM + 128 KB battery-backed SRAM (4 x 32 KB banks) + 4-bit HD44780 2x16 LCD
 // + 4x8 switch matrix (27 buttons) + 7x8 LED matrix (50 LEDs) + 2 DSP PWM LFO Rate LEDs
-// + 4x8 ADC knob mux (32 pots) + 46,875 Hz native audio -> host rate cubic resampler.
+// + 4x8 ADC knob mux (32 pots) + 46,875 Hz native audio -> host rate polyphase FIR resampler.
 class VirusABoard {
 public:
     static constexpr double kNativeSampleRate = 46875.0; // 12 MHz / 256
     static constexpr size_t kSysRamSize       = 32768;
     static constexpr size_t kNvramSize        = 131072;  // 4 x 32 KB SRAM banks
+
+    // Kaiser-windowed sinc polyphase FIR kernel (shared by output resampler and EXT IN decimator).
+    struct PolyphaseFir {
+        static constexpr int kPhases = 64;
+        int taps = 0;
+        std::vector<float> table; // (kPhases + 1) rows x taps
+
+        void configure(int numTaps, double fcNorm, double beta, double fracSign);
+        float eval(const float* histAtPos, float frac01) const noexcept;
+    };
+
+    // Double-buffered circular sample history allowing contiguous branchless FIR reads.
+    struct FirHistory {
+        int channels = 0;
+        int taps = 0;
+        int pos = 0;
+        std::vector<float> data; // channels * 2 * taps
+
+        void configure(int numChannels, int numTaps);
+        void clear() noexcept;
+        void advance() noexcept;
+        void writeNewest(int ch, float value) noexcept;
+        const float* readPtr(int ch) const noexcept;
+    };
 
     struct LcdState {
         std::array<uint8_t, 128> ddram{};
@@ -75,6 +99,7 @@ public:
 
     void setHostSampleRate(double sampleRate);
     double getHostSampleRate() const { return hostSampleRate_; }
+    int latencyHostSamples() const noexcept { return outLatencySamples_; }
     void setMidiOutCallback(MidiOutFn fn) { midiOutFn_ = std::move(fn); }
     void setTurboMidi(bool turbo) { mcu.setTurboMidi(turbo); }
 
@@ -126,19 +151,15 @@ private:
     uint32_t mcuFracRem_ = 0;
     uint32_t mcuOvershoot_ = 0;
 
-    // 4-point history per channel for zero-alloc Catmull-Rom cubic resampling
-    // plus 4-pole cascaded Butterworth anti-aliasing filter when downsampling.
-    struct BiquadCoeff {
-        float b0 = 1.0f, b1 = 0.0f, b2 = 0.0f, a1 = 0.0f, a2 = 0.0f;
-    };
-    struct BiquadState {
-        float z1 = 0.0f, z2 = 0.0f;
-    };
-    BiquadCoeff reconCoeff_[2]{};
-    BiquadState reconState_[6][2]{};
-    bool reconEnabled_ = false;
+    // Kaiser-windowed sinc polyphase FIR resampler (6 output channels) and
+    // matching EXT IN anti-aliasing decimator when hostSampleRate_ > kNativeSampleRate.
+    PolyphaseFir outFir_;
+    FirHistory outHist_;
+    PolyphaseFir extFir_;
+    FirHistory extHist_;
+    bool extDecimEnabled_ = false;
     bool unityRate_ = false;
-    float hist_[6][4]{};
+    int outLatencySamples_ = 0;
     bool booted_ = false;
 
     std::array<uint8_t, 32> pots_{};

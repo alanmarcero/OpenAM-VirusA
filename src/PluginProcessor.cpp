@@ -428,21 +428,28 @@ void OpenVirusAProcessor::prepareToPlay(double sampleRate, int samplesPerBlock) 
         midiOutBytesUsed_ = 0;
 
         safetyLimiter_.prepare(hostSampleRate_);
+        auxDelay2_.reset();
+        auxDelay3_.reset();
+        auxDelayWasLookahead_ = false;
         applyMasterVolumeFromSettings();
         postFx_.prepare(hostSampleRate_);
         masterGainSmooth_.reset(hostSampleRate_, 0.005);
         masterGainSmooth_.setCurrentAndTargetValue(currentMasterGain());
 
         board_.setHostSampleRate(hostSampleRate_);
+        boardLatencySamples_.store(board_.latencyHostSamples(), std::memory_order_relaxed);
         midiOutFramer_.reset();
         publishSnapshotLocked();
     }
-    setLatencySamples(suite::SafetyLimiter::latencyForMode(prepMode));
+    setLatencySamples(totalLatencySamples(prepMode));
 }
 
 void OpenVirusAProcessor::reset() {
     std::lock_guard<std::mutex> lk(boardMutex_);
     safetyLimiter_.reset();
+    auxDelay2_.reset();
+    auxDelay3_.reset();
+    auxDelayWasLookahead_ = false;
     postFx_.reset();
     masterGainSmooth_.setCurrentAndTargetValue(currentMasterGain());
     releaseTrackedNotesLocked(-1);
@@ -757,20 +764,35 @@ void OpenVirusAProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::M
                 const float gain = masterGainSmooth_.getNextValue();
                 c1L[i] *= gain;
                 c1R[i] *= gain;
-                if (dst2L != nullptr) c2L[i] *= gain;
-                if (dst2R != nullptr) c2R[i] *= gain;
-                if (dst3L != nullptr) c3L[i] *= gain;
-                if (dst3R != nullptr) c3R[i] *= gain;
+                if (dst2L != nullptr) c2L[i] *= kMasterMakeupGain;
+                if (dst2R != nullptr) c2R[i] *= kMasterMakeupGain;
+                if (dst3L != nullptr) c3L[i] *= kMasterMakeupGain;
+                if (dst3R != nullptr) c3R[i] *= kMasterMakeupGain;
+            }
+
+            postFx_.process(c1L, c1R, chunk, rt.postFx, bpm);
+            const bool lookahead = (safetyLimiter_.mode() == suite::SafetyLimiter::Mode::Lookahead);
+            safetyLimiter_.process(c1L, c1R, chunk);
+            blkP1L = std::max(blkP1L, safetyLimiter_.peakL());
+            blkP1R = std::max(blkP1R, safetyLimiter_.peakR());
+
+            if (lookahead && !auxDelayWasLookahead_) {
+                auxDelay2_.reset();
+                auxDelay3_.reset();
+            }
+            auxDelayWasLookahead_ = lookahead;
+            if (lookahead) {
+                auxDelay2_.process(dst2L != nullptr ? c2L : nullptr,
+                                   dst2R != nullptr ? c2R : nullptr, chunk);
+                auxDelay3_.process(dst3L != nullptr ? c3L : nullptr,
+                                   dst3R != nullptr ? c3R : nullptr, chunk);
+            }
+            for (int i = 0; i < chunk; ++i) {
                 blkP2L = std::max(blkP2L, std::abs(c2L[i]));
                 blkP2R = std::max(blkP2R, std::abs(c2R[i]));
                 blkP3L = std::max(blkP3L, std::abs(c3L[i]));
                 blkP3R = std::max(blkP3R, std::abs(c3R[i]));
             }
-
-            postFx_.process(c1L, c1R, chunk, rt.postFx, bpm);
-            safetyLimiter_.process(c1L, c1R, chunk);
-            blkP1L = std::max(blkP1L, safetyLimiter_.peakL());
-            blkP1R = std::max(blkP1R, safetyLimiter_.peakR());
 
             // Tap post-limiter stereo audio and capture scope before metronome and mono folddown.
             const float* tapPtrs[2] = { c1L, c1R };
@@ -1644,7 +1666,7 @@ void OpenVirusAProcessor::timerCallback() {
         syncBoardToApvtsMessageThread(true);
     if ((timerTickCount_ % 5) == 0) {
         refreshLockedParamMask();
-        const int lat = safetyLimiter_.latencySamples();
+        const int lat = totalLatencySamples(safetyLimiter_.mode());
         if (lat != getLatencySamples())
             setLatencySamples(lat);
     }
@@ -1802,6 +1824,7 @@ void OpenVirusAProcessor::saveRomPathConfig(const juce::String& path) const {
 void OpenVirusAProcessor::swapBoardLocked(const virusa::VirusABoard& next, const char* romLabel) {
     board_.copyStateFrom(next);
     board_.setHostSampleRate(hostSampleRate_);
+    boardLatencySamples_.store(board_.latencyHostSamples(), std::memory_order_relaxed);
     board_.setTurboMidi(extSettings_.rt.turboMidi);
     lastTurboMidi_ = extSettings_.rt.turboMidi;
     resetModeAndEditStateLocked();
@@ -2172,7 +2195,7 @@ void OpenVirusAProcessor::setStateInformation(const void* data, int sizeInBytes)
     }
 
     const auto restoredMode = suite::SafetyLimiter::effectiveMode(extSettings_.rt.limiterMode, extSettings_.rt.zeroLatencyMode);
-    setLatencySamples(suite::SafetyLimiter::latencyForMode(restoredMode));
+    setLatencySamples(totalLatencySamples(restoredMode));
 
     // Must run OUTSIDE suppressMarkingDirty() scope per LastSessionState contract.
     lastSession_.onExternalStateRestored();
@@ -2190,7 +2213,7 @@ void OpenVirusAProcessor::applyExtendedSettings(const suite::ExtendedSettings& n
     applyMasterVolumeFromSettings();
     rtSettings_.publish(extSettings_.rt);
     const auto mode = suite::SafetyLimiter::effectiveMode(extSettings_.rt.limiterMode, extSettings_.rt.zeroLatencyMode);
-    setLatencySamples(suite::SafetyLimiter::latencyForMode(mode));
+    setLatencySamples(totalLatencySamples(mode));
 }
 
 suite::HardwareRomInfo OpenVirusAProcessor::buildHardwareRomInfo() const {
