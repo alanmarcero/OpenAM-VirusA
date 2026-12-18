@@ -1023,7 +1023,14 @@ int main() {
                                        .getChildFile("openam_virusa_rt_presets_db_" +
                                                      juce::String(juce::Random::getSystemRandom().nextInt64()) + ".json");
                 rtProc->patchManager().setDatabaseFile(tmpDb);
-                const bool bootOk = std::memcmp(rtProc->getUiSnapshot().editBuffer + 240, "Overture K", 10) == 0;
+                const auto bootSnap = rtProc->getUiSnapshot();
+                const bool bootOk = std::memcmp(bootSnap.editBuffer + 240, "BA Air4Lfe", 10) == 0;
+                check(bootOk &&
+                          rtProc->getProgramName(0) == "BA Air4Lfe" &&
+                          rtProc->currentPatchDisplayName() == "[A000] BA Air4Lfe" &&
+                          std::strcmp(bootSnap.lcdLine0, "  A0  BA Air4Lfe") == 0 &&
+                          !juce::String(bootSnap.lcdLine1).containsIgnoreCase("check"),
+                      "Fresh boot lands cleanly on uppercase A000 'BA Air4Lfe' with no checksum prompt");
                 auto bankHashes = [&rtProc](const char* id) {
                     std::vector<uint64_t> out;
                     for (const auto& b : rtProc->patchManager().banks()) {
@@ -1037,6 +1044,13 @@ int main() {
                 };
                 const auto ramABefore = bankHashes("ram_a");
                 const auto ramBBefore = bankHashes("ram_b");
+                const bool ramSeededOk = (ramABefore == bankHashes("alan_m_all_stars") &&
+                                          ramBBefore == bankHashes("alan_m_moog_ti"));
+                const auto* romC0 = rtProc->patchManager().findByUri("rom_c::0");
+                const auto* romD0 = rtProc->patchManager().findByUri("rom_d::0");
+                check(ramSeededOk && romC0 != nullptr && romC0->name == "Overture K" &&
+                          romD0 != nullptr && romD0->name == "Low",
+                      "Fresh boot seeds RAM A/B with Alan M banks while keeping ROM C/D factory-pure");
                 auto loadUri = [&](const char* uri) {
                     const auto* rec = rtProc->patchManager().findByUri(uri);
                     if (rec == nullptr || !rtProc->loadPatchRecord(*rec))
@@ -1061,12 +1075,135 @@ int main() {
                           std::memcmp(snapB0.editBuffer + 240, "BA AlwsMog", 10) == 0 &&
                           ramUnchanged,
                       "loadPatchRecord loads bundled Single dumps into edit buffer preserving A[29]/B[60] and RAM A/B");
+
+                // </> traversal over seeded RAM Bank A (including wrap-around) and initCurrentPatch() -> C127.
+                auto rtEd = std::make_unique<OpenVirusAEditor>(*rtProc);
+                auto* prevBtn = findButtonByText(*rtEd, "<");
+                auto* nextBtn = findButtonByText(*rtEd, ">");
+                bool stepOk = (prevBtn != nullptr && nextBtn != nullptr && prevBtn->onClick && nextBtn->onClick);
+                if (stepOk) {
+                    rtProc->uiSelectBankProgram(0, 0);
+                    runMs(180);
+                    nextBtn->onClick();
+                    runMs(180);
+                    stepOk = stepOk && (rtProc->currentPatchDisplayName() == "[A001] BA BigStuf");
+                    prevBtn->onClick();
+                    runMs(180);
+                    stepOk = stepOk && (rtProc->currentPatchDisplayName() == "[A000] BA Air4Lfe");
+                    prevBtn->onClick();
+                    runMs(180);
+                    stepOk = stepOk && (rtProc->currentPatchDisplayName() == "[A127] PL JP08 64");
+                    nextBtn->onClick();
+                    runMs(180);
+                    stepOk = stepOk && (rtProc->currentPatchDisplayName() == "[A000] BA Air4Lfe");
+                }
+                rtEd.reset();
+                check(stepOk, "</> buttons traverse seeded RAM Bank A cleanly with wrap-around");
+
+                rtProc->initCurrentPatch();
+                runMs(180);
+                const auto initSnap = rtProc->getUiSnapshot();
+                check(rtProc->currentBank.load(std::memory_order_relaxed) == 2 &&
+                          rtProc->currentProgram.load(std::memory_order_relaxed) == 127 &&
+                          std::memcmp(initSnap.editBuffer + 240, " - START -", 10) == 0 &&
+                          rtProc->currentPatchDisplayName().startsWith("[C127] ") &&
+                          juce::String(initSnap.statusToast).contains("C127"),
+                      "initCurrentPatch loads ROM C127 - START - and updates toast to C127");
+
+                // Multi part bank remap (0->2, 1->3), setStateInformation() factory NVRAM override, and installRomImage().
+                auto extractNvram = [](OpenVirusAProcessor& p, juce::MemoryBlock& out) {
+                    juce::MemoryBlock bin;
+                    p.getStateInformation(bin);
+                    auto xml = juce::AudioProcessor::getXmlFromBinary(bin.getData(), static_cast<int>(bin.getSize()));
+                    return xml != nullptr && out.fromBase64Encoding(xml->getStringAttribute("nvramBase64")) &&
+                           out.getSize() >= virusa::VirusABoard::kNvramSize;
+                };
+                juce::File romFile;
+                for (const auto& candidate : {
+                         juce::File::getCurrentWorkingDirectory().getChildFile("../roms/First_A_28.mid"),
+                         juce::File::getCurrentWorkingDirectory().getChildFile("roms/First_A_28.mid"),
+                         juce::File(__FILE__).getParentDirectory().getParentDirectory().getChildFile("roms/First_A_28.mid") }) {
+                    if (candidate.existsAsFile()) {
+                        romFile = candidate;
+                        break;
+                    }
+                }
+                virusa::VirusARomImage factoryRom;
+                const bool loadedRomFile = romFile.existsAsFile() &&
+                                           virusa::VirusARomLoader::loadFromFile(romFile.getFullPathName().toStdString(), factoryRom) &&
+                                           factoryRom.valid;
+                juce::MemoryBlock seededNv;
+                const bool gotSeededNv = extractNvram(*rtProc, seededNv);
+                bool multiRemapOk = loadedRomFile && gotSeededNv;
+                bool sawBank0 = false;
+                bool sawBank1 = false;
+                virusa::VirusABoard factoryBoard;
+                if (multiRemapOk) {
+                    multiRemapOk = factoryBoard.loadRom(factoryRom);
+                    for (size_t i = 0; i < 0x2400u && multiRemapOk; ++i)
+                        multiRemapOk = (factoryBoard.sysRam[i] == 0xFFu);
+                    const auto* seededBytes = static_cast<const uint8_t*>(seededNv.getData());
+                    for (size_t m = 0; m < 128u && multiRemapOk; ++m) {
+                        for (size_t p = 0; p < 16u; ++p) {
+                            const size_t off = 0x08000u + m * 256u + 32u + p;
+                            const uint8_t orig = factoryBoard.nvram[off];
+                            const uint8_t expected = (orig <= 1u) ? static_cast<uint8_t>(orig + 2u) : orig;
+                            if (orig == 0u) sawBank0 = true;
+                            if (orig == 1u) sawBank1 = true;
+                            if (seededBytes[off] != expected) {
+                                multiRemapOk = false;
+                                break;
+                            }
+                        }
+                    }
+                }
+                check(multiRemapOk && sawBank0 && sawBank1,
+                      "Fresh boot remaps factory Multi part bank bytes 0->2 and 1->3 while keeping ROM C/D intact");
+
+                bool restoreOk = loadedRomFile && factoryBoard.rom.valid;
+                bool installRomSeedOk = false;
+                if (restoreOk) {
+                    auto restoreProc = std::make_unique<OpenVirusAProcessor>();
+                    const bool startedSeeded = (restoreProc->getProgramName(0) == "BA Air4Lfe");
+                    const auto factoryBlob = factoryBoard.captureNvramState();
+                    juce::MemoryBlock factoryNvMb(factoryBlob.data(), factoryBlob.size());
+                    juce::XmlElement stateXml("OpenAMVirusAState");
+                    stateXml.setAttribute("version", 2);
+                    stateXml.setAttribute("bank", 0);
+                    stateXml.setAttribute("program", 0);
+                    stateXml.setAttribute("nvramBase64", factoryNvMb.toBase64Encoding());
+                    juce::MemoryBlock factoryState;
+                    juce::AudioProcessor::copyXmlToBinary(stateXml, factoryState);
+                    restoreProc->setStateInformation(factoryState.getData(), static_cast<int>(factoryState.getSize()));
+                    const auto rSnap = restoreProc->getUiSnapshot();
+                    const auto* rRamA0 = restoreProc->patchManager().findByUri("ram_a::0");
+                    const auto* rRamB0 = restoreProc->patchManager().findByUri("ram_b::0");
+                    juce::MemoryBlock restoredNv;
+                    const bool multiVerbatim = extractNvram(*restoreProc, restoredNv) &&
+                                               std::memcmp(static_cast<const uint8_t*>(restoredNv.getData()) + 0x08000u,
+                                                           factoryBoard.nvram.data() + 0x08000u, 0x8000u) == 0;
+                    restoreOk = startedSeeded &&
+                                restoreProc->getProgramName(0) == "Overture K" &&
+                                restoreProc->currentPatchDisplayName() == "[A000] Overture K" &&
+                                std::memcmp(rSnap.editBuffer + 240, "Overture K", 10) == 0 &&
+                                rRamA0 != nullptr && rRamA0->name == "Overture K" &&
+                                rRamB0 != nullptr && rRamB0->name == "Low" &&
+                                multiVerbatim;
+
+                    if (restoreProc->loadRomFromFile(romFile, false)) {
+                        const auto reSnap = restoreProc->getUiSnapshot();
+                        installRomSeedOk = (restoreProc->getProgramName(0) == "BA Air4Lfe" &&
+                                            std::strcmp(reSnap.lcdLine0, "  A0  BA Air4Lfe") == 0);
+                    }
+                }
+                check(restoreOk, "setStateInformation overrides seeded NVRAM with saved factory NVRAM verbatim");
+                check(installRomSeedOk, "loadRomFromFile (installRomImage) seeds RAM A/B and boots onto A000 BA Air4Lfe");
                 (void)tmpDb.deleteFile();
             }
 
             // nrpnEnabled blocks 11-byte Virus param SysEx without blocking Page A CCs (6/38/98/99).
             {
-                const uint8_t pc127[5] = { 0xB0u, 0x20u, 0x00u, 0xC0u, 127u };
+                const uint8_t pc127[5] = { 0xB0u, 0x20u, 0x02u, 0xC0u, 127u };
                 juce::MidiBuffer b;
                 b.addEvent(pc127, 3, 0);
                 b.addEvent(pc127 + 3, 2, 0);

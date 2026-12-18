@@ -80,7 +80,7 @@ int main(int argc, char** argv) {
     auto proc = std::make_unique<OpenVirusAProcessor>();
     proc->prepareToPlay(48000.0, 256);
 
-    // Run a brief audio settle pass so bundled OS 2.80 settles onto A000 Overture K.
+    // Run a brief audio settle pass so bundled OS 2.80 settles onto A000 BA Air4Lfe.
     juce::AudioBuffer<float> buf(2, 256);
     juce::MidiBuffer midi;
     for (int b = 0; b < 8; ++b) {
@@ -119,7 +119,7 @@ int main(int argc, char** argv) {
     proc->setToastMessage("");
     auto baseSnap = proc->getUiSnapshot();
     baseSnap.statusToast[0] = '\0';
-    // Deterministic bright LFO PWM values representing an active, breathing patch on A000 Overture K.
+    // Deterministic bright LFO PWM values representing an active, breathing patch on A000 BA Air4Lfe.
     baseSnap.lfo1LedPwm = 0.88f;
     baseSnap.lfo2LedPwm = 0.42f;
     if (baseSnap.ledBits == 0) {
@@ -160,7 +160,7 @@ int main(int argc, char** argv) {
     litSnap.peakOut3L = 0.22f;
     litSnap.peakOut3R = 0.25f;
     litSnap.cpuLoadPct = 24.6f;
-    writeLcdText(litSnap, "1 A0  Overture K", "Cutoff     +094 ");
+    writeLcdText(litSnap, "1 A0  BA Air4Lfe", "Cutoff     +094 ");
     editor->setTopBarSnapshot(litSnap);
     editor->panel().setSnapshotOverride(litSnap, true);
     if (!savePng(renderComponent(*editor, 1.0f), outDir.getChildFile("lit.png"))) {

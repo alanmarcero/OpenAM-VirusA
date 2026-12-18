@@ -272,7 +272,7 @@ void OpenVirusAEditor::configureTopBar() {
     addAndMakeVisible(prevBtn_);
     addAndMakeVisible(nextBtn_);
 
-    styleBarButton(patchPill_, "[A000] Overture K", "Open Patch Browser (512 Singles + 128 Multi + User)");
+    styleBarButton(patchPill_, "[A000] BA Air4Lfe", "Open Patch Browser (512 Singles + 128 Multi + User)");
     patchPill_.setColour(juce::TextButton::buttonColourId, juce::Colour(0xff141812));
     patchPill_.setColour(juce::TextButton::textColourOffId, col::lcdCenter);
     patchPill_.onClick = [this]() { togglePatchBrowser(); };

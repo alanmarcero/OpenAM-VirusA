@@ -197,6 +197,29 @@ bool decodeBundledBank(const BundledBankSpec& spec, std::vector<uint8_t>& outPay
     return true;
 }
 
+void seedBundledNvram(virusa::VirusABoard& board) {
+    if (board.nvram.size() < virusa::VirusABoard::kNvramSize)
+        return;
+    const auto& banks = bundledBanks();
+    std::vector<uint8_t> bankBuf;
+    const bool seededA = decodeBundledBank(banks[0], bankBuf) && bankBuf.size() == 0x8000u;
+    if (seededA)
+        std::memcpy(board.nvram.data() + 0x10000u, bankBuf.data(), 0x8000u);
+    const bool seededB = decodeBundledBank(banks[1], bankBuf) && bankBuf.size() == 0x8000u;
+    if (seededB)
+        std::memcpy(board.nvram.data() + 0x18000u, bankBuf.data(), 0x8000u);
+    if (!seededA && !seededB)
+        return;
+    // Remap factory Multi part bank bytes from RAM A/B (0/1) to ROM C/D (2/3) so they keep referencing factory Singles.
+    for (size_t m = 0; m < static_cast<size_t>(kSlotsPerBank); ++m) {
+        uint8_t* partBanks = board.nvram.data() + 0x08000u + m * 256u + 32u;
+        for (size_t p = 0; p < 16u; ++p) {
+            if ((seededA && partBanks[p] == 0u) || (seededB && partBanks[p] == 1u))
+                partBanks[p] = static_cast<uint8_t>(partBanks[p] + 2u);
+        }
+    }
+}
+
 float* safeWritePtr(juce::AudioBuffer<float>& buf, int chIdx) noexcept {
     if (chIdx < 0 || chIdx >= buf.getNumChannels())
         return nullptr;
@@ -1826,6 +1849,7 @@ bool OpenVirusAProcessor::installRomImage(const virusa::VirusARomImage& image,
     auto fresh = std::make_unique<virusa::VirusABoard>();
     if (!fresh->loadRom(image))
         return false;
+    seedBundledNvram(*fresh);
     fresh->setHostSampleRate(sr);
     fresh->setTurboMidi(extSettings_.rt.turboMidi);
     (void)fresh->boot(8000);
@@ -1844,8 +1868,10 @@ bool OpenVirusAProcessor::loadBundledRom() {
     }
 #endif
 #if defined(OPENAM_VIRUSA_BUNDLED_ROM) && OPENAM_VIRUSA_BUNDLED_ROM
-    static std::once_flag sRegisterBundledOnce;
-    std::call_once(sRegisterBundledOnce, []() {
+    // Cache one seeded cold-boot template here so VirusABoard stays factory-pure and instantiation stays fast.
+    static std::once_flag sBundledOnce;
+    static virusa::VirusABoard sBundledTemplate;
+    std::call_once(sBundledOnce, []() {
         virusa::VirusARomImage img;
         const bool ok = virusa::VirusARomLoader::loadFromMidBuffers(
             reinterpret_cast<const uint8_t*>(virusaroms::First_A_28_mid),
@@ -1854,12 +1880,13 @@ bool OpenVirusAProcessor::loadBundledRom() {
             static_cast<size_t>(virusaroms::second_A_28_midSize),
             "Bundled OS 2.80 (v280g)",
             img);
-        if (ok && img.valid)
-            virusa::VirusABoard::registerBundledRom(img);
+        if (!ok || !img.valid || !sBundledTemplate.loadRom(img))
+            return;
+        seedBundledNvram(sBundledTemplate);
+        (void)sBundledTemplate.boot(12000);
     });
-    const auto& tmpl = virusa::VirusABoard::bundledBootedTemplate();
-    if (tmpl.isBooted() && tmpl.rom.valid) {
-        return installBootedBoard(tmpl, "OS 2.80 v280g (Bundled)",
+    if (sBundledTemplate.isBooted() && sBundledTemplate.rom.valid) {
+        return installBootedBoard(sBundledTemplate, "OS 2.80 v280g (Bundled)",
                                   "<bundled:roms/First_A_28.mid+second_A_28.mid>", false);
     }
 #endif
@@ -1947,7 +1974,7 @@ void OpenVirusAProcessor::changeProgramName(int index, const juce::String& newNa
 juce::String OpenVirusAProcessor::currentPatchDisplayName() const {
     const auto snap = getUiSnapshot();
     if (!snap.booted)
-        return "[A000] Overture K";
+        return "[A000] BA Air4Lfe";
     const int bank = std::clamp(currentBank.load(std::memory_order_relaxed), 0, 4);
     const int prog = std::clamp(currentProgram.load(std::memory_order_relaxed), 0, 127);
     static constexpr const char* kBankLetter = "ABCDM";
@@ -2589,8 +2616,8 @@ void OpenVirusAProcessor::revertToSavedPatch() {
 }
 
 void OpenVirusAProcessor::initCurrentPatch() {
-    uiSelectBankProgram(0, 127); // A127 - START -
-    setToastMessage("Loaded A127 - START - init patch");
+    uiSelectBankProgram(2, 127); // C127 - START -
+    setToastMessage("Loaded C127 - START - init patch");
 }
 
 void OpenVirusAProcessor::mutateCurrentPatch(float amount01) {
