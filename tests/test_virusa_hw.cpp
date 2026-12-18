@@ -529,6 +529,159 @@ void testCpuDspPrimitives() {
         empty.renderHostBlock(z, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, 4);
         check(z[0] == 0.0f && z[1] == 0.0f && z[2] == 0.0f && z[3] == 0.0f,
               "VirusABoard::renderHostBlock zero-fills without ROM and guards non-positive counts");
+
+        // VIRUSA-04: DSP56303 ESSI0 SSISR.TDE clears only after all CRB[16:14]-enabled TX regs are written.
+        {
+            virusa::Dsp56303 ed;
+            constexpr uint32_t kCrbAll3 = (7u << 14) | (1u << 18); // TE0|TE1|TE2|TIE
+            constexpr uint32_t kCrbTe0  = (1u << 16) | (1u << 18); // TE0|TIE
+            ed.writeX(0xFFFFB6u, kCrbAll3);
+            ed.clockEssi0Slot(true, 0);
+            const bool tdeRaised = (ed.readX(0xFFFFB7u) & (1u << 6)) != 0u && ed.essi0.txIrqPending;
+            ed.writeX(0xFFFFBCu, 0x111111u); // TX0
+            const bool afterTx0 = (ed.readX(0xFFFFB7u) & (1u << 6)) != 0u && ed.essi0.txIrqPending;
+            ed.writeX(0xFFFFBBu, 0x222222u); // TX1
+            const bool afterTx1 = (ed.readX(0xFFFFB7u) & (1u << 6)) != 0u && ed.essi0.txIrqPending;
+            ed.writeX(0xFFFFBAu, 0x333333u); // TX2
+            const bool afterTx2 = (ed.readX(0xFFFFB7u) & (1u << 6)) == 0u && !ed.essi0.txIrqPending;
+
+            // Out-of-order writes and mask reset across consecutive slots.
+            ed.clockEssi0Slot(false, 0);
+            ed.writeX(0xFFFFBAu, 0x444444u); // TX2
+            ed.writeX(0xFFFFBCu, 0x555555u); // TX0
+            const bool waitTx1 = (ed.readX(0xFFFFB7u) & (1u << 6)) != 0u;
+            ed.writeX(0xFFFFBBu, 0x666666u); // TX1
+            const bool clearedOoo = (ed.readX(0xFFFFB7u) & (1u << 6)) == 0u;
+
+            // Only TE0 enabled: writing TX0 alone clears TDE.
+            ed.writeX(0xFFFFB6u, kCrbTe0);
+            ed.clockEssi0Slot(true, 0);
+            const bool te0Raised = (ed.readX(0xFFFFB7u) & (1u << 6)) != 0u;
+            ed.writeX(0xFFFFBCu, 0x777777u);
+            const bool te0Cleared = (ed.readX(0xFFFFB7u) & (1u << 6)) == 0u && !ed.essi0.txIrqPending;
+
+            check(tdeRaised && afterTx0 && afterTx1 && afterTx2 && waitTx1 && clearedOoo && te0Raised && te0Cleared,
+                  "DSP56303 ESSI0 clears SSISR.TDE only after all CRB[16:14]-enabled TX registers are written");
+        }
+
+        // VIRUSA-02: Kaiser-windowed polyphase FIR resampler flatness, image rejection, and EXT IN anti-aliasing.
+        {
+            constexpr double kPi = 3.14159265358979323846;
+            constexpr double kNative = virusa::VirusABoard::kNativeSampleRate;
+            constexpr double kBeta = 8.0;
+            constexpr double kMaxPass = 0.4535 * kNative;
+            constexpr int kN = 4096;
+
+            auto foldHz = [](double f, double fs) {
+                double r = std::fmod(std::abs(f), fs);
+                return (r > 0.5 * fs) ? (fs - r) : r;
+            };
+            auto measureToneDb = [&](const std::vector<double>& buf, double fs, double freqHz) {
+                const double w = 2.0 * kPi * foldHz(freqHz, fs) / fs;
+                double re = 0.0, im = 0.0, wsum = 0.0;
+                for (int n = 0; n < static_cast<int>(buf.size()); ++n) {
+                    const double win = 0.5 - 0.5 * std::cos(2.0 * kPi * double(n) / double(buf.size() - 1));
+                    const double v = buf[static_cast<size_t>(n)] * win;
+                    wsum += win;
+                    re += v * std::cos(w * double(n));
+                    im -= v * std::sin(w * double(n));
+                }
+                const double amp = 2.0 * std::hypot(re, im) / wsum;
+                return 20.0 * std::log10(std::max(amp, 1e-12));
+            };
+
+            auto runOutFir = [&](double hostSr, double f0, double& fundDb, double& imgDb) {
+                const int taps = (hostSr < kNative) ? 96 : 64;
+                const double fcHz = (hostSr < kNative)
+                                        ? std::clamp(std::min(kMaxPass, 0.5 * hostSr - 0.0277 * kNative), 1000.0, kMaxPass)
+                                        : kMaxPass;
+                virusa::VirusABoard::PolyphaseFir fir;
+                virusa::VirusABoard::FirHistory hist;
+                fir.configure(taps, fcHz / kNative, kBeta, -1.0);
+                hist.configure(1, taps);
+                const double step = kNative / hostSr;
+                double phase = 0.0;
+                int64_t nIdx = 0;
+                std::vector<double> cap(kN, 0.0);
+                for (int i = 0; i < kN + 256; ++i) {
+                    phase += step;
+                    while (phase >= 1.0) {
+                        phase -= 1.0;
+                        hist.advance();
+                        hist.writeNewest(0, static_cast<float>(std::sin(2.0 * kPi * f0 * double(nIdx) / kNative)));
+                        ++nIdx;
+                    }
+                    const double y = fir.eval(hist.readPtr(0), static_cast<float>(phase));
+                    if (i >= 256)
+                        cap[static_cast<size_t>(i - 256)] = y;
+                }
+                fundDb = measureToneDb(cap, hostSr, f0);
+                imgDb = measureToneDb(cap, hostSr, kNative - f0);
+            };
+
+            bool outOk = true;
+            for (double sr : { 44100.0, 48000.0, 88200.0, 96000.0 }) {
+                for (double f0 : { 1000.0, 10000.0, 15000.0, 18000.0, 20000.0 }) {
+                    double fundDb = 0.0, imgDb = 0.0;
+                    runOutFir(sr, f0, fundDb, imgDb);
+                    const double maxDroop = (f0 <= 18000.0) ? 0.2 : 1.0;
+                    if (std::abs(fundDb) > maxDroop)
+                        outOk = false;
+                    if ((sr == 44100.0 || sr == 48000.0) && (f0 == 10000.0 || f0 == 15000.0) && imgDb > -70.0)
+                        outOk = false;
+                }
+            }
+            double foldFund = 0.0, foldImg = 0.0;
+            runOutFir(44100.0, 22250.0, foldFund, foldImg);
+            outOk = outOk && (foldFund <= -70.0 && foldImg <= -70.0);
+            check(outOk, "Polyphase FIR output resampler meets +-0.2 dB@18k, <=1 dB@20k, and <=-70 dBc image/foldback");
+
+            auto runExtDecim = [&](double hostSr, double f0, double& rmsPkDb, double& aliasDb) {
+                const int taps = std::clamp(static_cast<int>(std::ceil(32.0 * hostSr / kNative)) * 2, 64, 256);
+                virusa::VirusABoard::PolyphaseFir fir;
+                virusa::VirusABoard::FirHistory hist;
+                fir.configure(taps, kMaxPass / hostSr, kBeta, 1.0);
+                hist.configure(1, taps);
+                const double step = kNative / hostSr;
+                double phase = 0.0;
+                std::vector<double> out;
+                out.reserve(kN + 300);
+                int i = 0;
+                while (static_cast<int>(out.size()) < kN + 256) {
+                    hist.advance();
+                    hist.writeNewest(0, static_cast<float>(std::sin(2.0 * kPi * f0 * double(i) / hostSr)));
+                    ++i;
+                    phase += step;
+                    if (phase >= 1.0) {
+                        phase -= 1.0;
+                        const float ef = std::clamp(static_cast<float>(phase / step), 0.0f, 1.0f);
+                        out.push_back(fir.eval(hist.readPtr(0), ef));
+                    }
+                }
+                std::vector<double> cap(out.begin() + 256, out.begin() + 256 + kN);
+                double sq = 0.0;
+                for (double v : cap) sq += v * v;
+                rmsPkDb = 20.0 * std::log10(std::max(std::sqrt(2.0 * sq / double(cap.size())), 1e-12));
+                aliasDb = measureToneDb(cap, kNative, f0);
+            };
+            double refRms = 0.0, refTone = 0.0, stopRms = 0.0, stopAlias = 0.0;
+            runExtDecim(96000.0, 1000.0, refRms, refTone);
+            runExtDecim(96000.0, 30000.0, stopRms, stopAlias);
+            check(std::abs(refTone) < 0.2 && stopRms <= -65.0 && stopAlias <= -65.0,
+                  "Polyphase FIR EXT IN decimator attenuates 30 kHz @ 96 kHz by >= 65 dB");
+
+            virusa::VirusABoard latBoard;
+            latBoard.setHostSampleRate(virusa::VirusABoard::kNativeSampleRate);
+            const int latNative = latBoard.latencyHostSamples();
+            latBoard.setHostSampleRate(44100.0);
+            const int lat44 = latBoard.latencyHostSamples();
+            latBoard.setHostSampleRate(48000.0);
+            const int lat48 = latBoard.latencyHostSamples();
+            latBoard.setHostSampleRate(96000.0);
+            const int lat96 = latBoard.latencyHostSamples();
+            check(latNative == 0 && lat44 == 45 && lat48 == 32 && lat96 == 65,
+                  "VirusABoard reports exact polyphase FIR latency (0 native, 45@44.1k, 32@48k, 65@96k)");
+        }
     }
 }
 
@@ -751,6 +904,37 @@ void testRealRomHardware(const std::string& romPath, bool runAll512) {
         measureExtIn(false, rl, rr);
         check(ll > 0.05f && lr < 1e-4f && rr > 0.05f && rl < 1e-4f,
               "EXT IN Static In L+R preserves strict L->L and R->R channel separation");
+
+        // VIRUSA-02 end-to-end: EXT IN Static Thru attenuates 30 kHz @ 96 kHz by >= 65 dB vs 1 kHz ref.
+        auto measureExtInRms96 = [&](double freqHz) {
+            virusa::VirusABoard eb;
+            eb.copyStateFrom(bootedClean);
+            eb.setHostSampleRate(96000.0);
+            eb.setTurboMidi(true);
+            eb.pushMidiMessage(pc127s, 5);
+            eb.runMs(180);
+            auto sp = [&](uint8_t idx, uint8_t val) {
+                const auto s = virusa::params::makeParamSysex(virusa::params::SysExPage::PageA, 0x40, idx, val);
+                eb.pushMidiMessage(s.data(), s.size());
+            };
+            sp(101, 2); sp(102, 1); sp(40, 127); sp(41, 127); sp(48, 64); sp(105, 0); sp(113, 0);
+            eb.runMs(100);
+            constexpr int kTotal = 8192;
+            std::vector<float> inL(kTotal, 0.0f), inR(kTotal, 0.0f), oL(kTotal, 0.0f), oR(kTotal, 0.0f);
+            for (int i = 0; i < kTotal; ++i)
+                inL[static_cast<size_t>(i)] = static_cast<float>(std::sin(2.0 * 3.14159265358979323846 * freqHz * double(i) / 96000.0));
+            eb.renderHostBlock(oL.data(), oR.data(), nullptr, nullptr, nullptr, nullptr, inL.data(), inR.data(), kTotal);
+            double sq = 0.0;
+            for (int i = 2048; i < kTotal; ++i)
+                sq += double(oL[static_cast<size_t>(i)]) * double(oL[static_cast<size_t>(i)]);
+            return std::sqrt(sq / double(kTotal - 2048));
+        };
+        const double ref1k = measureExtInRms96(1000.0);
+        const double stop30k = measureExtInRms96(30000.0);
+        const double attenDb = 20.0 * std::log10(std::max(stop30k, 1e-12) / std::max(ref1k, 1e-12));
+        std::cout << "[INFO] EXT IN 96 kHz 30 kHz vs 1 kHz thru attenuation: " << attenDb << " dB\n";
+        check(ref1k > 0.05 && attenDb <= -65.0,
+              "EXT IN Static Thru @ 96 kHz attenuates 30 kHz alias by >= 65 dB");
     }
 
     // Regression: MCU clock drift over 1.0 s native (46,875 frames = 1,000,000 machine cycles)

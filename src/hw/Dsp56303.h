@@ -242,6 +242,7 @@ public:
         bool     rxIrqPending = false;
         bool     txIrqPending = false;
         bool     isLastSlot = false;
+        uint8_t  txWrittenMask = 0; // Bits 0/1/2 for TX0/TX1/TX2 written since last TDE assert
         uint32_t txWriteCount = 0;
 
         // Captured stereo samples (slot 0 = L, slot 1 = R) for OUT 1/2/3
