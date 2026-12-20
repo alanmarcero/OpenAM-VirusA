@@ -91,6 +91,7 @@ public:
     void reset() override;
     bool isBusesLayoutSupported(const BusesLayout& layouts) const override;
     void processBlock(juce::AudioBuffer<float>&, juce::MidiBuffer&) override;
+    void processBlockBypassed(juce::AudioBuffer<float>&, juce::MidiBuffer&) override;
 
     juce::AudioProcessorEditor* createEditor() override;
     bool hasEditor() const override { return true; }
@@ -472,6 +473,8 @@ private:
     std::atomic<int> savedEditorH_{ 0 };
     std::atomic<bool> pendingBankRebuild_{ false };
     int timerTickCount_ = 0;
+    juce::MidiBuffer deferredMidi_;
+    bool bypassReleased_ = false;
 
     // Declared LAST per LastSessionState destruction-order invariant.
     suite::LastSessionState lastSession_{ *this, "OpenAM-VirusA" };
