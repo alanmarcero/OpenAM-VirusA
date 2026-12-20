@@ -250,6 +250,62 @@ void applyLockedBytes(uint8_t patch[256], const uint8_t cur[256],
     }
 }
 
+bool readSysexBytesFromFile(const juce::File& file, juce::MemoryBlock& out) {
+    static constexpr juce::int64 kMaxFileBytes = 16LL * 1024LL * 1024LL;
+    out.reset();
+    if (!file.existsAsFile() || file.isSymbolicLink() || file.getSize() <= 0 || file.getSize() > kMaxFileBytes)
+        return false;
+    if (!file.hasFileExtension(".mid"))
+        return file.loadFileAsData(out) && out.getSize() > 0 && static_cast<juce::int64>(out.getSize()) <= kMaxFileBytes;
+    auto in = file.createInputStream();
+    if (in == nullptr)
+        return false;
+    juce::MidiFile mf;
+    if (!mf.readFrom(*in, false))
+        return false;
+    for (int t = 0; t < mf.getNumTracks(); ++t) {
+        const auto* track = mf.getTrack(t);
+        if (track == nullptr)
+            continue;
+        for (int e = 0; e < track->getNumEvents(); ++e) {
+            const auto& msg = track->getEventPointer(e)->message;
+            if (!msg.isSysEx())
+                continue;
+            const auto* raw = msg.getRawData();
+            const int len = msg.getRawDataSize();
+            if (raw == nullptr || len < 267 || raw[0] != 0xF0 || raw[len - 1] != 0xF7)
+                continue;
+            if (static_cast<juce::int64>(out.getSize()) + len > kMaxFileBytes)
+                return out.getSize() > 0;
+            out.append(raw, static_cast<size_t>(len));
+        }
+    }
+    return out.getSize() > 0;
+}
+
+struct ParsedVirusADump {
+    uint8_t bank = 0;
+    uint8_t prog = 0;
+    std::array<uint8_t, 256> patch{};
+};
+
+std::vector<ParsedVirusADump> parseAllSingleDumps(const uint8_t* bytes, size_t n) {
+    std::vector<ParsedVirusADump> out;
+    size_t i = 0;
+    while (i < n) {
+        if (bytes[i] != 0xF0) { ++i; continue; }
+        size_t end = i + 1;
+        while (end < n && bytes[end] != 0xF7 && (bytes[end] & 0x80u) == 0) ++end;
+        if (end >= n) break;
+        if (bytes[end] != 0xF7) { i = end; continue; }
+        ParsedVirusADump d;
+        if (parseSingleDumpSysex(bytes + i, end - i + 1, d.bank, d.prog, d.patch.data()))
+            out.push_back(d);
+        i = end + 1;
+    }
+    return out;
+}
+
 void setParamBit(uint64_t& lo, uint64_t& hi, uint8_t idx) noexcept {
     if (idx < 64) {
         lo |= (1ULL << idx);
@@ -2261,44 +2317,30 @@ suite::HardwareRomInfo OpenVirusAProcessor::buildHardwareRomInfo() const {
 
 bool OpenVirusAProcessor::importSysexFromFile(const juce::File& file) {
     juce::MemoryBlock mb;
-    if (!file.loadFileAsData(mb) || mb.getSize() < 11)
+    if (!readSysexBytesFromFile(file, mb) || mb.getSize() < 11)
         return false;
-    const auto* bytes = static_cast<const uint8_t*>(mb.getData());
-    const size_t n = mb.getSize();
+    const auto dumps = parseAllSingleDumps(static_cast<const uint8_t*>(mb.getData()), mb.getSize());
+    if (dumps.empty()) {
+        setToastMessage("No valid Virus A Single dumps found");
+        return false;
+    }
     struct NvramWrite {
         size_t offset = 0;
         std::array<uint8_t, 256> patch{};
     };
     std::vector<NvramWrite> nvramWrites;
-    int imported = 0;
-    size_t i = 0;
-    while (i < n) {
-        if (bytes[i] != 0xF0) { ++i; continue; }
-        size_t end = i + 1;
-        while (end < n && bytes[end] != 0xF7 && (bytes[end] & 0x80u) == 0) ++end;
-        if (end >= n) break;
-        if (bytes[end] != 0xF7) { i = end; continue; }
-        const size_t frameLen = end - i + 1;
-        uint8_t bank = 0, prog = 0;
-        uint8_t patch[256]{};
-        if (parseSingleDumpSysex(bytes + i, frameLen, bank, prog, patch)) {
-            if (imported == 0) {
-                juce::MemoryBlock pmb(patch, 256);
-                applySingleEditBlock(pmb, true);
-            }
-            if ((bank == 1 || bank == 2) && prog < 128) {
-                NvramWrite w;
-                w.offset = (bank == 1 ? 0x10000u : 0x18000u) + size_t(prog) * 256u;
-                std::memcpy(w.patch.data(), patch, 256);
-                nvramWrites.push_back(w);
-            }
-            ++imported;
+    for (size_t i = 0; i < dumps.size(); ++i) {
+        const auto& d = dumps[i];
+        if (i == 0) {
+            juce::MemoryBlock pmb(d.patch.data(), 256);
+            applySingleEditBlock(pmb, true);
         }
-        i = end + 1;
-    }
-    if (imported == 0) {
-        setToastMessage("No valid Virus A Single dumps found");
-        return false;
+        if ((d.bank == 1 || d.bank == 2) && d.prog < 128) {
+            NvramWrite w;
+            w.offset = (d.bank == 1 ? 0x10000u : 0x18000u) + size_t(d.prog) * 256u;
+            w.patch = d.patch;
+            nvramWrites.push_back(w);
+        }
     }
     if (!nvramWrites.empty()) {
         {
@@ -2310,7 +2352,7 @@ bool OpenVirusAProcessor::importSysexFromFile(const juce::File& file) {
         }
         rebuildPatchManagerBanks();
     }
-    setToastMessage("Imported " + juce::String(imported) + " patch(es)");
+    setToastMessage("Imported " + juce::String(static_cast<int>(dumps.size())) + " patch(es)");
     return true;
 }
 
@@ -2516,47 +2558,81 @@ void OpenVirusAProcessor::rebuildPatchManagerBanks() {
     }
     banks.push_back(std::move(mb));
 
-    if (userBanksRoot_.isDirectory()) {
-        int uIdx = 5;
+    auto scanFolder = [&](const juce::String& bankId, const juce::String& bankName, const juce::File& folder,
+                          bool readOnly, bool recursive) {
+        suite::BankRecord ub;
+        ub.id = bankId;
+        ub.name = bankName;
+        ub.kind = suite::BankKind::User;
+        ub.readOnly = readOnly;
+        ub.originalIndex = static_cast<int>(banks.size());
+        ub.folderPath = folder;
+        const auto files = suite::PatchBankManager::collectPatchFiles(
+            folder, ".syx;.mid", patchManager_.zipCacheDirectory(), recursive);
+        int slot = 0;
+        for (const auto& f : files) {
+            if (f.isSymbolicLink() || (folder.isDirectory() && !f.isAChildOf(folder)))
+                continue;
+            juce::MemoryBlock raw;
+            std::vector<ParsedVirusADump> dumps;
+            if (readSysexBytesFromFile(f, raw))
+                dumps = parseAllSingleDumps(static_cast<const uint8_t*>(raw.getData()), raw.getSize());
+            if (dumps.size() > 1) {
+                for (size_t di = 0; di < dumps.size(); ++di) {
+                    const auto& d = dumps[di];
+                    suite::PatchRecord pr;
+                    pr.uri = f.getFullPathName() + "::" + juce::String(static_cast<int>(di));
+                    pr.bankId = ub.id;
+                    pr.bankIndex = ub.originalIndex;
+                    pr.slotIndex = slot++;
+                    const juce::String nm = juce::String(extractAsciiName(d.patch.data() + 240, 10)).trim();
+                    pr.name = nm.isNotEmpty() ? nm : (f.getFileNameWithoutExtension() + " " + juce::String(static_cast<int>(di + 1)));
+                    pr.nativeCategory = categoryName(d.patch[251] & 0x7Fu);
+                    pr.stdCategory = suite::mapNativeCategoryToStandard(pr.nativeCategory, pr.name);
+                    pr.contentHash = suite::fnv1a64(d.patch.data(), 256);
+                    pr.readOnly = readOnly;
+                    pr.sourceFile = f;
+                    ub.patches.push_back(std::move(pr));
+                }
+                continue;
+            }
+            suite::PatchRecord pr;
+            pr.uri = f.getFullPathName();
+            pr.bankId = ub.id;
+            pr.bankIndex = ub.originalIndex;
+            pr.slotIndex = slot++;
+            pr.name = f.getFileNameWithoutExtension();
+            pr.stdCategory = "Init/Other";
+            pr.readOnly = readOnly;
+            pr.sourceFile = f;
+            if (dumps.size() == 1) {
+                pr.nativeCategory = categoryName(dumps[0].patch[251] & 0x7Fu);
+                pr.stdCategory = suite::mapNativeCategoryToStandard(pr.nativeCategory, pr.name);
+                pr.contentHash = suite::fnv1a64(dumps[0].patch.data(), 256);
+            }
+            ub.patches.push_back(std::move(pr));
+        }
+        banks.push_back(std::move(ub));
+    };
+
+    if (userBanksRoot_.isDirectory() && !userBanksRoot_.isSymbolicLink()) {
+        const auto rootFiles = suite::PatchBankManager::collectPatchFiles(
+            userBanksRoot_, ".syx;.mid", patchManager_.zipCacheDirectory(), false);
+        if (!rootFiles.empty())
+            scanFolder("user_root", "UserBanks Root", userBanksRoot_, false, false);
         for (const auto& dir : userBanksRoot_.findChildFiles(juce::File::findDirectories, false)) {
             if (dir.isSymbolicLink() || !dir.isAChildOf(userBanksRoot_))
                 continue;
-            suite::BankRecord ub;
-            ub.id = "user_" + dir.getFileName();
-            ub.name = dir.getFileName();
-            ub.kind = suite::BankKind::User;
-            ub.readOnly = false;
-            ub.originalIndex = uIdx++;
-            ub.folderPath = dir;
-            int slot = 0;
-            for (const auto& f : dir.findChildFiles(juce::File::findFiles, false, "*.syx")) {
-                if (f.isSymbolicLink() || !f.isAChildOf(dir))
-                    continue;
-                suite::PatchRecord pr;
-                pr.uri = f.getFullPathName();
-                pr.bankId = ub.id;
-                pr.bankIndex = ub.originalIndex;
-                pr.slotIndex = slot++;
-                pr.name = f.getFileNameWithoutExtension();
-                pr.stdCategory = "Init/Other";
-                pr.readOnly = false;
-                pr.sourceFile = f;
-                if (f.getSize() == 267) {
-                    juce::MemoryBlock raw;
-                    uint8_t bankByte = 0, progByte = 0;
-                    uint8_t patch[256]{};
-                    if (f.loadFileAsData(raw) &&
-                        parseSingleDumpSysex(static_cast<const uint8_t*>(raw.getData()), raw.getSize(),
-                                             bankByte, progByte, patch)) {
-                        pr.nativeCategory = categoryName(patch[251] & 0x7Fu);
-                        pr.stdCategory = suite::mapNativeCategoryToStandard(pr.nativeCategory, pr.name);
-                        pr.contentHash = suite::fnv1a64(patch, 256);
-                    }
-                }
-                ub.patches.push_back(std::move(pr));
-            }
-            banks.push_back(std::move(ub));
+            scanFolder("user_" + dir.getFileName(), dir.getFileName(), dir, false, true);
         }
+    }
+    for (const auto& src : patchManager_.externalSources()) {
+        if (!src.enabled)
+            continue;
+        const juce::File target(src.path);
+        if (!target.exists())
+            continue;
+        scanFolder("ext_" + src.id, target.getFileNameWithoutExtension(), target, true, true);
     }
     patchManager_.setBanks(std::move(banks));
 }
@@ -2580,6 +2656,23 @@ bool OpenVirusAProcessor::loadPatchRecord(const suite::PatchRecord& rec) {
         return true;
     }
     if (rec.sourceFile.existsAsFile()) {
+        if (rec.uri.contains("::")) {
+            juce::MemoryBlock raw;
+            if (!readSysexBytesFromFile(rec.sourceFile, raw))
+                return false;
+            const auto dumps = parseAllSingleDumps(static_cast<const uint8_t*>(raw.getData()), raw.getSize());
+            const int dIdx = rec.uri.fromLastOccurrenceOf("::", false, false).getIntValue();
+            if (dIdx < 0 || static_cast<size_t>(dIdx) >= dumps.size())
+                return false;
+            const auto& patch = dumps[static_cast<size_t>(dIdx)].patch;
+            applySingleEditBlock(juce::MemoryBlock(patch.data(), patch.size()), true);
+            patchManager_.recordRecent(rec.uri);
+            lastSavedBlock_ = captureSingleEditBlock();
+            pushUndoSnapshot("load");
+            patchDirty_.store(false, std::memory_order_relaxed);
+            setToastMessage("Loaded " + juce::String(extractAsciiName(patch.data() + 240, 10)));
+            return true;
+        }
         const bool ok = importSysexFromFile(rec.sourceFile);
         if (ok) {
             patchManager_.recordRecent(rec.uri);
