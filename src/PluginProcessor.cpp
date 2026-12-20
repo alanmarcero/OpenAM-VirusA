@@ -425,6 +425,7 @@ void OpenVirusAProcessor::prepareToPlay(double sampleRate, int samplesPerBlock) 
         auxScratchR3_.assign(cap, 0.0f);
         midiOut_.clear();
         midiOut_.ensureSize(kMidiOutReserveBytes);
+        deferredMidi_.ensureSize(4096);
         midiOutBytesUsed_ = 0;
 
         safetyLimiter_.prepare(hostSampleRate_);
@@ -544,12 +545,31 @@ OpenVirusAProcessor::UiSnapshotPod OpenVirusAProcessor::getUiSnapshot() const {
     return snap;
 }
 
+void OpenVirusAProcessor::processBlockBypassed(juce::AudioBuffer<float>& buffer, juce::MidiBuffer&) {
+    buffer.clear();
+    if (bypassReleased_)
+        return;
+    std::unique_lock<std::mutex> lk(boardMutex_, std::try_to_lock);
+    if (!lk.owns_lock())
+        return;
+    deferredMidi_.clear();
+    for (uint8_t ch = 0; ch < 16; ++ch) {
+        const uint8_t susOff[3] = { static_cast<uint8_t>(0xB0u | ch), 64u, 0u };
+        board_.pushMidiMessage(susOff, 3);
+    }
+    releaseTrackedNotesLocked(-1);
+    bypassReleased_ = true;
+}
+
 void OpenVirusAProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::MidiBuffer& midiMessages) {
     juce::ScopedNoDenormals noDenormals;
+    bypassReleased_ = false;
     const int numSamples = buffer.getNumSamples();
     const int totalCh = buffer.getNumChannels();
 
     if (numSamples <= 0) {
+        for (const auto meta : midiMessages)
+            deferredMidi_.addEvent(meta.data, meta.numBytes, 0);
         midiMessages.clear();
         return;
     }
@@ -557,10 +577,17 @@ void OpenVirusAProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::M
     const auto rt = rtSettings_.copyLatest();
     std::unique_lock<std::mutex> lk(boardMutex_, std::try_to_lock);
     if (!lk.owns_lock()) {
-        // Always clear audio/MIDI on try_to_lock miss so hosts never echo stale data.
+        // Keep MIDI for the next locked block so a note-off is never lost.
         buffer.clear();
+        for (const auto meta : midiMessages)
+            deferredMidi_.addEvent(meta.data, meta.numBytes, 0);
         midiMessages.clear();
         return;
+    }
+    if (!deferredMidi_.isEmpty()) {
+        deferredMidi_.addEvents(midiMessages, 0, -1, 0);
+        midiMessages.swapWith(deferredMidi_);
+        deferredMidi_.clear();
     }
 
     const size_t minScratch = std::min({ monoScratchR_.size(), auxScratchL2_.size(),
