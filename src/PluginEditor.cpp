@@ -737,6 +737,7 @@ void OpenVirusAEditor::togglePatchBrowser() {
     cb.onRenameUserBank = [this](const juce::String& id, const juce::String& n) { (void)proc_.renameUserPatchBank(id, n); };
     cb.onDuplicateUserBank = [this](const juce::String& id) { (void)proc_.duplicateUserPatchBank(id); };
     cb.onDeleteUserBank = [this](const juce::String& id) { (void)proc_.deleteUserPatchBank(id); };
+    cb.onRescan = [this]() { proc_.rebuildPatchManagerBanks(); };
     cb.onClose = [this]() {
         stopAutoAudition();
         if (browserOverlay_ != nullptr)
