@@ -47,9 +47,10 @@ public:
 private:
     class TopBarButton final : public juce::TextButton {
     public:
+        bool scrollWheelEnabled = true;
         std::function<void()> onRepeatStep;
         void mouseWheelMove(const juce::MouseEvent& e, const juce::MouseWheelDetails& w) override {
-            if (onWheel && std::abs(w.deltaY) > 1e-4f) {
+            if (scrollWheelEnabled && onWheel && std::abs(w.deltaY) > 1e-4f) {
                 onWheel(w.deltaY > 0.0f ? 1 : -1);
                 return;
             }
@@ -118,6 +119,8 @@ private:
     bool lastCanRedo_ = false;
     bool reducedMotion_ = false;
     std::array<uint8_t, 10> lastPatchName_{};
+    std::array<char, 10> lastMultiName_{};
+    uint32_t lastMidiCcRev_ = 0xFFFFFFFFu;
     uint64_t auditionGen_ = 0;
     bool auditionNoteActive_ = false;
     bool suppressingSizeSave_ = false;

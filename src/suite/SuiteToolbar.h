@@ -249,15 +249,36 @@ public:
 
     void updateTelemetry(float peakL, float peakR, float grDb, bool clipped, int voices, float cpuPct)
     {
-        peakL_ = detail::clampFinite(peakL, 0.0f, 1.5f, 0.0f);
-        peakR_ = detail::clampFinite(peakR, 0.0f, 1.5f, 0.0f);
-        grDb_ = detail::clampFinite(grDb, 0.0f, 24.0f, 0.0f);
-        clipped_ = clipped;
-        voices_ = std::max(0, voices);
-        cpuPct_ = detail::clampFinite(cpuPct, 0.0f, 100.0f, 0.0f);
+        const float nextPeakL = detail::clampFinite(peakL, 0.0f, 1.5f, 0.0f);
+        const float nextPeakR = detail::clampFinite(peakR, 0.0f, 1.5f, 0.0f);
+        const float nextGrDb = detail::clampFinite(grDb, 0.0f, 24.0f, 0.0f);
+        const int nextVoices = std::max(0, voices);
+        const float nextCpuPct = detail::clampFinite(cpuPct, 0.0f, 100.0f, 0.0f);
+        const int prevCpuInt = static_cast<int>(std::round(cpuPct_));
+        const int nextCpuInt = static_cast<int>(std::round(nextCpuPct));
+        const bool prevGr = grDb_ > 0.3f;
+        const bool nextGr = nextGrDb > 0.3f;
+        const bool changed = std::abs(nextPeakL - peakL_) > 0.004f
+                          || std::abs(nextPeakR - peakR_) > 0.004f
+                          || (nextPeakL == 0.0f && peakL_ != 0.0f)
+                          || (nextPeakR == 0.0f && peakR_ != 0.0f)
+                          || prevGr != nextGr
+                          || clipped != clipped_
+                          || nextVoices != voices_
+                          || nextCpuInt != prevCpuInt
+                          || panicFlashTicks_ > 0;
         if (panicFlashTicks_ > 0)
             --panicFlashTicks_;
-        repaint(meterBounds_);
+        if (!changed)
+            return;
+        peakL_ = nextPeakL;
+        peakR_ = nextPeakR;
+        grDb_ = nextGrDb;
+        clipped_ = clipped;
+        voices_ = nextVoices;
+        cpuPct_ = nextCpuPct;
+        if (!meterBounds_.isEmpty())
+            repaint(meterBounds_);
     }
 
     void paint(juce::Graphics &g) override

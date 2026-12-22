@@ -303,8 +303,9 @@ void VirusADeepDrawer::paint(juce::Graphics& g) {
         float norm = 0.0f;
         int val = 0;
         if (auto* p = proc_.apvts().getParameter(cell.def->id)) {
-            norm = p->getValue();
-            val = juce::roundToInt(p->convertFrom0to1(norm));
+            const float plain = proc_.midiCc().valueFor(cell.def->id);
+            norm = std::clamp(p->convertTo0to1(plain), 0.0f, 1.0f);
+            val = juce::roundToInt(plain);
         }
 
         const float d = std::clamp(cell.bounds.getHeight() * 0.44f, 30.0f, 40.0f);
@@ -378,7 +379,7 @@ void VirusADeepDrawer::mouseDown(const juce::MouseEvent& e) {
         return;
     dragCell_ = idx;
     dragStartY_ = e.position.y;
-    dragStartNorm_ = p->getValue();
+    dragStartNorm_ = std::clamp(p->convertTo0to1(proc_.midiCc().valueFor(cell.def->id)), 0.0f, 1.0f);
     proc_.uiBeginParamGesture(cell.def->id);
 }
 
@@ -416,6 +417,7 @@ void VirusADeepDrawer::mouseUp(const juce::MouseEvent&) {
 void VirusADeepDrawer::mouseDoubleClick(const juce::MouseEvent& e) {
     if (isParamMenuTrigger(e))
         return;
+    endActiveDrag();
     const int idx = hitTestCell(e.position);
     if (idx < 0)
         return;
