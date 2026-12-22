@@ -136,6 +136,41 @@ std::string extractAsciiName(const uint8_t* ptr, size_t len) {
     return out;
 }
 
+bool parseVirusALcdPatchHeader(const char line0[17], int& outBank, int& outProg) noexcept {
+    int i = 0;
+    while (i < 6 && line0[i] == ' ')
+        ++i;
+    if (i >= 5)
+        return false;
+    int bank = -1;
+    switch (line0[i]) {
+        case 'A': case 'a': bank = 0; break;
+        case 'B': case 'b': bank = 1; break;
+        case 'C': case 'c': bank = 2; break;
+        case 'D': case 'd': bank = 3; break;
+        case 'M': case 'm': bank = 4; break;
+        default: return false;
+    }
+    ++i;
+    if (i >= 6 || line0[i] < '0' || line0[i] > '9')
+        return false;
+    int prog = 0;
+    int digits = 0;
+    while (i < 6 && line0[i] >= '0' && line0[i] <= '9' && digits < 3) {
+        prog = prog * 10 + (line0[i] - '0');
+        ++i;
+        ++digits;
+    }
+    if (prog < 0 || prog > 127)
+        return false;
+    // Must be followed by a space (cols 0..5 are the slot prefix; cols 6..15 are the 10-char name).
+    if (i < 6 && line0[i] != ' ')
+        return false;
+    outBank = bank;
+    outProg = prog;
+    return true;
+}
+
 constexpr size_t kSingleDumpBytes = 267u;
 constexpr int kSlotsPerBank = 128;
 
@@ -576,6 +611,8 @@ void OpenVirusAProcessor::resetModeAndEditStateLocked() noexcept {
     pendingModeSwitch_ = false;
     pendingProgramAfterMode_ = false;
     pendingProgDelaySamples_ = 0;
+    lastLcdBank_ = -1;
+    lastLcdProg_ = -1;
     resetMultiPcStateLocked();
 
     const uint64_t curEditSeq = pendingEditSeq_.load(std::memory_order_acquire);
@@ -1059,6 +1096,8 @@ void OpenVirusAProcessor::flushCommandsLocked() {
                 const int prog = std::clamp(cmd.b, 0, 127);
                 currentBank.store(bank, std::memory_order_relaxed);
                 currentProgram.store(prog, std::memory_order_relaxed);
+                lastLcdBank_ = -1;
+                lastLcdProg_ = -1;
                 const bool wasWaitingSingle = !inMultiMode_ && pendingProgramAfterMode_ && pendingTargetBank_ < 4;
                 const bool wasWaitingMulti = inMultiMode_ && pendingProgramAfterMode_ && pendingTargetBank_ == 4;
                 const int prevProgDelay = pendingProgDelaySamples_;
@@ -1552,6 +1591,31 @@ void OpenVirusAProcessor::publishSnapshotLocked() {
         std::memcpy(dst.globalBuffer, board_.sysRam.data() + 0x2400, 128);
         dst.multiPart0OutSel = board_.sysRam[kSysRamPart0OutSelOffset] & 0x7Fu;
     }
+
+    int lcdBank = -1;
+    int lcdProg = -1;
+    const bool hasLcdPatch = tel.booted && parseVirusALcdPatchHeader(tel.lcdLine0, lcdBank, lcdProg);
+    if (hasLcdPatch && !pendingModeSwitch_ && !pendingProgramAfterMode_ && multiPcState_ == MultiPcState::Idle) {
+        if (lastLcdBank_ >= 0 && (lcdBank != lastLcdBank_ || lcdProg != lastLcdProg_)) {
+            currentBank.store(lcdBank, std::memory_order_relaxed);
+            currentProgram.store(lcdProg, std::memory_order_relaxed);
+            inMultiMode_ = (lcdBank == 4);
+        }
+        lastLcdBank_ = lcdBank;
+        lastLcdProg_ = lcdProg;
+    }
+
+    const int curProg = std::clamp(currentProgram.load(std::memory_order_relaxed), 0, 127);
+    if (hasLcdPatch && lcdBank == 4) {
+        std::memcpy(dst.multiName, tel.lcdLine0 + 6, 10);
+        dst.multiName[10] = '\0';
+    } else if (board_.nvram.size() >= 0x10000) {
+        std::memcpy(dst.multiName, board_.nvram.data() + 0x08000u + size_t(curProg) * 256u + 4u, 10);
+        dst.multiName[10] = '\0';
+    } else {
+        std::memset(dst.multiName, ' ', 10);
+        dst.multiName[10] = '\0';
+    }
     dst.heldNotesLo = heldLo_;
     dst.heldNotesHi = heldHi_;
     dst.pitchBend = pitchBend_;
@@ -1748,7 +1812,11 @@ void OpenVirusAProcessor::timerCallback() {
     if (pendingBankRebuild_.exchange(false, std::memory_order_relaxed))
         syncBoardToApvtsMessageThread(true);
     if ((timerTickCount_ % 5) == 0) {
-        refreshLockedParamMask();
+        const uint32_t rev = midiCc_.revision();
+        if (rev != lastLockedMaskRev_) {
+            lastLockedMaskRev_ = rev;
+            refreshLockedParamMask();
+        }
         const int lat = totalLatencySamples(safetyLimiter_.mode());
         if (lat != getLatencySamples())
             setLatencySamples(lat);
@@ -2086,7 +2154,10 @@ juce::String OpenVirusAProcessor::currentPatchDisplayName() const {
     static constexpr const char* kBankLetter = "ABCDM";
     char prefix[16];
     std::snprintf(prefix, sizeof(prefix), "[%c%03d] ", kBankLetter[bank], prog);
-    return juce::String(prefix) + extractAsciiName(snap.editBuffer + 240, 10);
+    const uint8_t* nameSrc = (bank == 4)
+        ? reinterpret_cast<const uint8_t*>(snap.multiName)
+        : (snap.editBuffer + 240);
+    return juce::String(prefix) + extractAsciiName(nameSrc, 10);
 }
 
 void OpenVirusAProcessor::getPanelPotRawArray(std::array<uint8_t, 32>& out) const {

@@ -50,6 +50,7 @@ public:
     ~VirusAPanel() override;
 
     void setSnapshot(const OpenVirusAProcessor::UiSnapshotPod& snap);
+    void refreshKnobVisuals();
     void setSnapshotOverride(const OpenVirusAProcessor::UiSnapshotPod& snap, bool active);
     void setQwertyEnabled(bool enabled) noexcept { qwertyEnabled_ = enabled; }
     void setScrollWheelEnabled(bool enabled) noexcept { scrollWheelEnabled_ = enabled; }
@@ -135,6 +136,7 @@ private:
 
     void initLayout();
     void ensureBackdropCache(float physScale);
+    void repaintLogicalRect(juce::Rectangle<float> r);
     void renderStaticBackdrop(juce::Graphics& g) const;
     void drawSilkscreenHeader(juce::Graphics& g) const;
     void drawSilkscreenBrackets(juce::Graphics& g) const;
@@ -145,8 +147,11 @@ private:
 
     juce::Point<float> toLogical(juce::Point<float> pt) const noexcept;
     juce::Rectangle<int> logicalToScreen(juce::Rectangle<float> r) const;
+    void resolveKnobTargets(size_t idx, const char*& primaryId, const char*& secondaryId) const noexcept;
+    float paramNormalizedEffective(const char* paramId, float fallbackNorm) const noexcept;
     float knobNormalized(size_t idx) const noexcept;
-    void setKnobNormalized(size_t idx, float norm01);
+    void setKnobNormalized(size_t idx, float norm01, const char* primaryId, const char* secondaryId);
+    void endActiveKnobDrag();
     int velocityForKeyY(float logicalY) const noexcept;
     bool hasActiveKeyboardFocus() const;
 
@@ -164,6 +169,7 @@ private:
     juce::String lastPopupParamId_;
 
     std::array<KnobLayout, 32> knobs_{};
+    std::array<float, 32> lastKnobVisual_{};
     std::array<SwitchLayout, 27> switches_{};
     std::vector<LedLayout> leds_;
 
@@ -186,6 +192,8 @@ private:
 
     DragKind dragKind_ = DragKind::None;
     int activeIndex_ = -1;
+    const char* activePrimaryId_ = nullptr;
+    const char* activeSecondaryId_ = nullptr;
     float dragStartY_ = 0.0f;
     float dragStartVal_ = 0.0f;
     int activeMouseNote_ = -1;

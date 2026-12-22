@@ -193,6 +193,9 @@ OpenVirusAEditor::~OpenVirusAEditor() {
 void OpenVirusAEditor::applyUiPreferences(const suite::ExtendedSettings& settings) {
     panel_.setQwertyEnabled(settings.qwertyCaptureEnabled);
     panel_.setScrollWheelEnabled(settings.scrollWheelEnabled);
+    prevBtn_.scrollWheelEnabled = settings.scrollWheelEnabled;
+    nextBtn_.scrollWheelEnabled = settings.scrollWheelEnabled;
+    patchPill_.scrollWheelEnabled = settings.scrollWheelEnabled;
     reducedMotion_ = settings.reducedMotion;
     panel_.setReducedMotion(settings.reducedMotion);
     if (settings.tooltipsEnabled && tooltipWindow_ == nullptr)
@@ -510,7 +513,8 @@ void OpenVirusAEditor::updateTopBarState() {
         lastBankUi_ = bank;
     }
     const bool nameChanged = (lastSnap_.booted != lastBootedUi_) ||
-                             (std::memcmp(lastPatchName_.data(), lastSnap_.editBuffer + 240, lastPatchName_.size()) != 0);
+                             (std::memcmp(lastPatchName_.data(), lastSnap_.editBuffer + 240, lastPatchName_.size()) != 0) ||
+                             (std::memcmp(lastMultiName_.data(), lastSnap_.multiName, lastMultiName_.size()) != 0);
     if (bankChanged || prog != lastProgUi_ || dirty != lastDirtyUi_ || lastProgUi_ < 0 || nameChanged) {
         const auto name = proc_.currentPatchDisplayName() + (dirty ? " *" : "");
         if (patchPill_.getButtonText() != name)
@@ -519,6 +523,7 @@ void OpenVirusAEditor::updateTopBarState() {
         lastDirtyUi_ = dirty;
         lastBootedUi_ = lastSnap_.booted;
         std::memcpy(lastPatchName_.data(), lastSnap_.editBuffer + 240, lastPatchName_.size());
+        std::memcpy(lastMultiName_.data(), lastSnap_.multiName, lastMultiName_.size());
     }
     if (ab != lastAbSlot_) {
         abBtn_.setButtonText(ab == 0 ? "A | b" : "a | B");
@@ -598,13 +603,19 @@ void OpenVirusAEditor::timerCallback() {
     const bool meterChanged = (std::abs(lastSnap_.peakOut1L - snap.peakOut1L) > 0.01f ||
                                std::abs(lastSnap_.peakOut1R - snap.peakOut1R) > 0.01f);
     const bool toastChanged = (std::strncmp(lastSnap_.statusToast, snap.statusToast, sizeof(snap.statusToast)) != 0);
-    const bool nameChanged = (std::memcmp(lastSnap_.editBuffer + 240, snap.editBuffer + 240, lastPatchName_.size()) != 0);
+    const bool nameChanged = (std::memcmp(lastSnap_.editBuffer + 240, snap.editBuffer + 240, lastPatchName_.size()) != 0) ||
+                             (std::memcmp(lastSnap_.multiName, snap.multiName, lastMultiName_.size()) != 0);
     const bool metaChanged = (lastSnap_.currentBank != snap.currentBank ||
                               lastSnap_.currentProgram != snap.currentProgram ||
                               lastSnap_.booted != snap.booted ||
                               lastSnap_.unknownOps != snap.unknownOps);
+    const uint32_t ccRev = proc_.midiCc().revision();
+    const bool ccChanged = (ccRev != lastMidiCcRev_);
+    if (ccChanged)
+        lastMidiCcRev_ = ccRev;
     const bool editChanged = (drawerMode_ == 1) &&
-                             (std::memcmp(lastSnap_.editBuffer, snap.editBuffer, sizeof(snap.editBuffer)) != 0 ||
+                             (ccChanged ||
+                              std::memcmp(lastSnap_.editBuffer, snap.editBuffer, sizeof(snap.editBuffer)) != 0 ||
                               std::memcmp(lastSnap_.globalBuffer, snap.globalBuffer, sizeof(snap.globalBuffer)) != 0 ||
                               lastSnap_.multiPart0OutSel != snap.multiPart0OutSel);
     const bool siliconChanged = (drawerMode_ == 2) &&
@@ -622,6 +633,7 @@ void OpenVirusAEditor::timerCallback() {
         if (toastChanged)
             repaint();
     }
+    panel_.refreshKnobVisuals();
     updateTopBarState();
 }
 

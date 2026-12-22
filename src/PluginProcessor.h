@@ -60,6 +60,7 @@ public:
 
         uint8_t  editBuffer[256]{};
         uint8_t  globalBuffer[128]{};
+        char     multiName[11]{};
         uint8_t  multiPart0OutSel = 1;
         uint64_t heldNotesLo = 0;
         uint64_t heldNotesHi = 0;
@@ -307,6 +308,7 @@ private:
     juce::MemoryBlock captureSingleEditBlock() const;
     void applySingleEditBlock(const juce::MemoryBlock& mb, bool preserveLocked);
     void refreshLockedParamMask();
+    uint32_t lastLockedMaskRev_ = 0xFFFFFFFFu;
 
     mutable std::mutex boardMutex_;
     virusa::VirusABoard board_;
@@ -397,6 +399,8 @@ private:
     double hostSampleRate_ = 48000.0;
     bool hostWasPlaying_ = false;
     double midiClockPhase_ = 0.0;
+    int lastLcdBank_ = -1;
+    int lastLcdProg_ = -1;
     float lastCpuPct_ = 0.0f;
 
     // Non-blocking OS 2.80 Single/Multi mode-switch scheduler (audio thread under boardMutex_).

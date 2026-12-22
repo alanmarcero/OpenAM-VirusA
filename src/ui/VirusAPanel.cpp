@@ -79,6 +79,7 @@ void showParamContextMenu(OpenVirusAProcessor& proc, VirusALook& look,
 
 VirusAPanel::VirusAPanel(OpenVirusAProcessor& proc, VirusALook& look)
     : proc_(proc), look_(look) {
+    setOpaque(true);
     setTitle("Virus A Control Panel");
     setDescription("Hardware front panel with 32 knobs, 27 switches, 2x16 LCD, pitch and mod wheels, and 49-key keyboard");
     setWantsKeyboardFocus(true);
@@ -253,12 +254,85 @@ void VirusAPanel::initLayout() {
     static constexpr const char* kRtLbl[4] = { "SER 4", "SER 6", "PAR 4", "SPLIT" };
     for (int i = 0; i < 4; ++i)
         leds_.push_back({ 1520.0f, 169.0f + static_cast<float>(i) * 15.5f, 3.1f, kRtBits[i], 0, kRtLbl[i], 1, -1 });
+
+    for (size_t i = 0; i < knobs_.size(); ++i)
+        lastKnobVisual_[i] = -1.0f;
+}
+
+void VirusAPanel::refreshKnobVisuals() {
+    if (hasOverride_)
+        return;
+    for (size_t i = 0; i < knobs_.size(); ++i) {
+        const float v = knobNormalized(i);
+        if (std::abs(v - lastKnobVisual_[i]) > 1e-4f) {
+            lastKnobVisual_[i] = v;
+            const auto& kl = knobs_[i];
+            const float span = kl.diameter + 16.0f;
+            repaintLogicalRect(juce::Rectangle<float>(span, span).withCentre({ kl.cx, kl.cy }));
+        }
+    }
+}
+
+void VirusAPanel::repaintLogicalRect(juce::Rectangle<float> r) {
+    if (getWidth() <= 0 || getHeight() <= 0)
+        return;
+    const float sx = static_cast<float>(getWidth()) / static_cast<float>(kCanvasW);
+    const float sy = static_cast<float>(getHeight()) / static_cast<float>(kPanelH);
+    const juce::Rectangle<float> scaled(r.getX() * sx, r.getY() * sy, r.getWidth() * sx, r.getHeight() * sy);
+    repaint(scaled.expanded(2.0f).getSmallestIntegerContainer());
 }
 
 void VirusAPanel::setSnapshot(const OpenVirusAProcessor::UiSnapshotPod& snap) {
+    const auto prev = snap_;
     snap_ = snap;
-    if (!hasOverride_)
-        repaint();
+    if (hasOverride_)
+        return;
+
+    const bool lcdChanged = (prev.lcdDisplayOn != snap.lcdDisplayOn)
+                         || (std::memcmp(prev.lcdRaw0, snap.lcdRaw0, 16) != 0)
+                         || (std::memcmp(prev.lcdRaw1, snap.lcdRaw1, 16) != 0)
+                         || (std::memcmp(prev.lcdCgram, snap.lcdCgram, 64) != 0);
+    if (lcdChanged)
+        repaintLogicalRect(lcdBezelRect_.expanded(4.0f));
+
+    const uint64_t ledDiff = prev.ledBits ^ snap.ledBits;
+    if (ledDiff != 0u) {
+        for (const auto& sw : switches_) {
+            if (sw.ledBit >= 0 && ((ledDiff >> sw.ledBit) & 1ULL) != 0u)
+                repaintLogicalRect(juce::Rectangle<float>(sw.w + 16.0f, sw.h + 16.0f).withCentre({ sw.cx, sw.cy }));
+        }
+        for (const auto& led : leds_) {
+            if (led.ledBit >= 0 && ((ledDiff >> led.ledBit) & 1ULL) != 0u) {
+                const float spill = led.r * 5.0f + 4.0f;
+                repaintLogicalRect({ led.cx - spill, led.cy - spill, spill * 2.0f, spill * 2.0f });
+            }
+        }
+    }
+
+    const float pL1 = effectiveLfoLed(prev.lfo1LedPwm, reducedMotion_);
+    const float nL1 = effectiveLfoLed(snap.lfo1LedPwm, reducedMotion_);
+    if (std::abs(pL1 - nL1) > 0.004f)
+        repaintLogicalRect({ 238.0f - 24.0f, 58.0f - 24.0f, 48.0f, 48.0f });
+    else
+        snap_.lfo1LedPwm = prev.lfo1LedPwm;
+
+    const float pL2 = effectiveLfoLed(prev.lfo2LedPwm, reducedMotion_);
+    const float nL2 = effectiveLfoLed(snap.lfo2LedPwm, reducedMotion_);
+    if (std::abs(pL2 - nL2) > 0.004f)
+        repaintLogicalRect({ 238.0f - 24.0f, 284.0f - 24.0f, 48.0f, 48.0f });
+    else
+        snap_.lfo2LedPwm = prev.lfo2LedPwm;
+
+    if (std::abs(prev.pitchBend - snap.pitchBend) > 0.002f)
+        repaintLogicalRect(pitchWheelRect_.expanded(12.0f));
+    else
+        snap_.pitchBend = prev.pitchBend;
+    if (std::abs(prev.modWheel - snap.modWheel) > 0.002f)
+        repaintLogicalRect(modWheelRect_.expanded(12.0f));
+    else
+        snap_.modWheel = prev.modWheel;
+    if (prev.heldNotesLo != snap.heldNotesLo || prev.heldNotesHi != snap.heldNotesHi)
+        repaintLogicalRect(keybedRect_.expanded(4.0f));
 }
 
 void VirusAPanel::setSnapshotOverride(const OpenVirusAProcessor::UiSnapshotPod& snap, bool active) {
@@ -595,20 +669,24 @@ void VirusAPanel::paint(juce::Graphics& g) {
     // Cache static artwork strictly by physical pixel scale factor (never multiply by getTransform()).
     const float physScale = g.getInternalContext().getPhysicalPixelScaleFactor();
     ensureBackdropCache(physScale);
-    if (backdropCache_.isValid())
+    if (backdropCache_.isValid()) {
+        g.setImageResamplingQuality(juce::Graphics::lowResamplingQuality);
         g.drawImage(backdropCache_, getLocalBounds().toFloat(), juce::RectanglePlacement::stretchToFit);
+    }
 
     const auto& s = hasOverride_ ? overrideSnap_ : snap_;
 
     juce::Graphics::ScopedSaveState ss(g);
     g.addTransform(juce::AffineTransform::scale(static_cast<float>(getWidth()) / static_cast<float>(kCanvasW),
                                                 static_cast<float>(getHeight()) / static_cast<float>(kPanelH)));
+    const auto clip = g.getClipBounds().toFloat();
 
     // 2x16 green-yellow LM16255 LCD driven directly by emulated HD44780 DDRAM + CGRAM.
-    VirusALook::drawVirusLcd(g, lcdBezelRect_, s.lcdRaw0, s.lcdRaw1, s.lcdCgram, s.lcdDisplayOn);
+    if (clip.intersects(lcdBezelRect_.expanded(4.0f)))
+        VirusALook::drawVirusLcd(g, lcdBezelRect_, s.lcdRaw0, s.lcdRaw1, s.lcdCgram, s.lcdDisplayOn);
 
     // Hover affordance on "-- DEMO --" trigger below CTRL + EDIT.
-    if (hoverDemo_) {
+    if (hoverDemo_ && clip.intersects(demoHitRect_.expanded(3.0f))) {
         g.setColour(col::ledAura.withAlpha(0.28f));
         g.drawRoundedRectangle(demoHitRect_, 2.5f, 1.0f);
     }
@@ -617,6 +695,8 @@ void VirusAPanel::paint(juce::Graphics& g) {
     for (size_t i = 0; i < switches_.size(); ++i) {
         const auto& sw = switches_[i];
         const auto r = juce::Rectangle<float>(sw.w, sw.h).withCentre({ sw.cx, sw.cy });
+        if (!clip.intersects(r.expanded(12.0f)))
+            continue;
         const bool down = localSwitchDown_[i] || proc_.isSwitchDown(sw.hwSwitch);
         const bool hasLed = (sw.ledBit >= 0);
         const bool ledOn = hasLed && hw::isLedLit(s.ledBits, sw.ledBit);
@@ -627,6 +707,9 @@ void VirusAPanel::paint(juce::Graphics& g) {
     // All 32 rotating satin-black fluted knobs.
     for (size_t i = 0; i < knobs_.size(); ++i) {
         const auto& kl = knobs_[i];
+        const float span = kl.diameter + 16.0f;
+        if (!clip.intersects(juce::Rectangle<float>(span, span).withCentre({ kl.cx, kl.cy })))
+            continue;
         const bool drag = (dragKind_ == DragKind::Knob && activeIndex_ == static_cast<int>(i));
         VirusALook::drawVirusKnobBody(g, kl.cx, kl.cy, kl.diameter, knobNormalized(i),
                                       hoverKnob_ == static_cast<int>(i), drag);
@@ -634,6 +717,9 @@ void VirusAPanel::paint(juce::Graphics& g) {
 
     // All 39 standalone yellow dome LEDs (including live 10-bit DSP PWM LFO Rate LEDs).
     for (const auto& led : leds_) {
+        const float spill = led.r * 5.0f + 4.0f;
+        if (!clip.intersects(juce::Rectangle<float>(led.cx - spill, led.cy - spill, spill * 2.0f, spill * 2.0f)))
+            continue;
         float b = 0.0f;
         if (led.pwmChannel == 1)
             b = effectiveLfoLed(s.lfo1LedPwm, reducedMotion_);
@@ -645,19 +731,25 @@ void VirusAPanel::paint(juce::Graphics& g) {
     }
 
     // Left-hand Virus kb ribbed Fatar PITCH & MOD wheels.
-    const float pitchNorm = hasOverride_
-        ? (s.pitchBend * 0.5f + 0.5f)
-        : (proc_.pitchBendNow.load(std::memory_order_relaxed) * 0.5f + 0.5f);
-    const float modNorm = hasOverride_
-        ? s.modWheel
-        : proc_.modWheelNow.load(std::memory_order_relaxed);
-    VirusALook::drawFatarWheel(g, pitchWheelRect_, pitchNorm, true, hoverPitch_, dragKind_ == DragKind::PitchWheel);
-    VirusALook::drawFatarWheel(g, modWheelRect_, modNorm, false, hoverMod_, dragKind_ == DragKind::ModWheel);
+    if (clip.intersects(pitchWheelRect_.expanded(12.0f))) {
+        const float pitchNorm = hasOverride_
+            ? (s.pitchBend * 0.5f + 0.5f)
+            : (proc_.pitchBendNow.load(std::memory_order_relaxed) * 0.5f + 0.5f);
+        VirusALook::drawFatarWheel(g, pitchWheelRect_, pitchNorm, true, hoverPitch_, dragKind_ == DragKind::PitchWheel);
+    }
+    if (clip.intersects(modWheelRect_.expanded(12.0f))) {
+        const float modNorm = hasOverride_
+            ? s.modWheel
+            : proc_.modWheelNow.load(std::memory_order_relaxed);
+        VirusALook::drawFatarWheel(g, modWheelRect_, modNorm, false, hoverMod_, dragKind_ == DragKind::ModWheel);
+    }
 
     // 49-key (C2..C6) compact playable Fatar keybed over crimson felt.
-    const uint64_t lo = hasOverride_ ? s.heldNotesLo : proc_.heldNotesLo.load(std::memory_order_relaxed);
-    const uint64_t hi = hasOverride_ ? s.heldNotesHi : proc_.heldNotesHi.load(std::memory_order_relaxed);
-    VirusALook::drawKeybed(g, keybedRect_, lo, hi, hoverNote_);
+    if (clip.intersects(keybedRect_.expanded(4.0f))) {
+        const uint64_t lo = hasOverride_ ? s.heldNotesLo : proc_.heldNotesLo.load(std::memory_order_relaxed);
+        const uint64_t hi = hasOverride_ ? s.heldNotesHi : proc_.heldNotesHi.load(std::memory_order_relaxed);
+        VirusALook::drawKeybed(g, keybedRect_, lo, hi, hoverNote_);
+    }
 }
 
 juce::Point<float> VirusAPanel::toLogical(juce::Point<float> pt) const noexcept {
@@ -702,19 +794,88 @@ int VirusAPanel::hitTestSwitchLogical(juce::Point<float> pt) const noexcept {
     return -1;
 }
 
+void VirusAPanel::resolveKnobTargets(size_t idx, const char*& primaryId, const char*& secondaryId) const noexcept {
+    secondaryId = nullptr;
+    if (idx >= knobs_.size()) {
+        primaryId = "";
+        return;
+    }
+    primaryId = params::kPanelKnobs[idx].id;
+    const auto& s = hasOverride_ ? overrideSnap_ : snap_;
+
+    // OSC 1/2 WAVE SEL / PW: OS 2.80 selects Spectral Wave when SHAPE < 64, Pulse Width when SHAPE >= 64.
+    if (idx == 6) {
+        const float shapePlain = proc_.midiCc().valueFor("osc1_shape");
+        if (juce::roundToInt(shapePlain) < 64)
+            primaryId = "osc1_wave_sel";
+        return;
+    }
+    if (idx == 10) {
+        const float shapePlain = proc_.midiCc().valueFor("osc2_shape");
+        if (juce::roundToInt(shapePlain) < 64)
+            primaryId = "osc2_wave_sel";
+        return;
+    }
+
+    // RESONANCE / ENV AMOUNT / KEYFOLLOW follow the active FILT 1 / FILT 2 SELECT LEDs.
+    if (idx == 17 || idx == 18 || idx == 19) {
+        const char* f2Id = (idx == 17) ? "flt_res2" : ((idx == 18) ? "flt_env_amt2" : "flt_keyfollow2");
+        const bool f1 = hw::isLedLit(s.ledBits, hw::LedBit::kFilt1Select);
+        const bool f2 = hw::isLedLit(s.ledBits, hw::LedBit::kFilt2Select);
+        if (f2 && !f1) {
+            primaryId = f2Id;
+            return;
+        }
+        if (f1 && f2)
+            secondaryId = f2Id;
+    }
+}
+
+float VirusAPanel::paramNormalizedEffective(const char* paramId, float fallbackNorm) const noexcept {
+    if (paramId == nullptr || paramId[0] == '\0')
+        return fallbackNorm;
+    if (auto* p = proc_.apvts().getParameter(paramId)) {
+        const float plain = proc_.midiCc().valueFor(paramId);
+        return std::clamp(p->convertTo0to1(plain), 0.0f, 1.0f);
+    }
+    return fallbackNorm;
+}
+
 float VirusAPanel::knobNormalized(size_t idx) const noexcept {
     if (idx >= knobs_.size())
         return 0.0f;
-    if (auto* p = proc_.apvts().getParameter(params::kPanelKnobs[idx].id))
-        return std::clamp(p->getValue(), 0.0f, 1.0f);
-    return static_cast<float>(params::kPanelKnobs[idx].defaultVal) / 127.0f;
+    const char* primaryId = nullptr;
+    const char* secondaryId = nullptr;
+    resolveKnobTargets(idx, primaryId, secondaryId);
+    const float fallback = static_cast<float>(params::kPanelKnobs[idx].defaultVal) / 127.0f;
+    return paramNormalizedEffective(primaryId, fallback);
 }
 
-void VirusAPanel::setKnobNormalized(size_t idx, float norm01) {
+void VirusAPanel::setKnobNormalized(size_t idx, float norm01, const char* primaryId, const char* secondaryId) {
     if (idx >= knobs_.size())
         return;
-    proc_.uiSetParamNormalized(params::kPanelKnobs[idx].id, std::clamp(norm01, 0.0f, 1.0f));
-    repaint();
+    const float clamped = std::clamp(norm01, 0.0f, 1.0f);
+    if (primaryId != nullptr && primaryId[0] != '\0')
+        proc_.uiSetParamNormalized(primaryId, clamped);
+    if (secondaryId != nullptr && secondaryId[0] != '\0')
+        proc_.uiSetParamNormalized(secondaryId, clamped);
+    lastKnobVisual_[idx] = knobNormalized(idx);
+    const auto& kl = knobs_[idx];
+    const float span = kl.diameter + 16.0f;
+    repaintLogicalRect(juce::Rectangle<float>(span, span).withCentre({ kl.cx, kl.cy }));
+}
+
+void VirusAPanel::endActiveKnobDrag() {
+    if (dragKind_ != DragKind::Knob)
+        return;
+    if (activePrimaryId_ != nullptr)
+        proc_.uiEndParamGesture(activePrimaryId_);
+    if (activeSecondaryId_ != nullptr)
+        proc_.uiEndParamGesture(activeSecondaryId_);
+    activePrimaryId_ = nullptr;
+    activeSecondaryId_ = nullptr;
+    dragKind_ = DragKind::None;
+    activeIndex_ = -1;
 }
 
 int VirusAPanel::velocityForKeyY(float logicalY) const noexcept {
@@ -761,22 +922,29 @@ void VirusAPanel::mouseDown(const juce::MouseEvent& e) {
 
     const int kIdx = hitTestKnobLogical(pt);
     if (kIdx >= 0) {
+        const char* primaryId = nullptr;
+        const char* secondaryId = nullptr;
+        resolveKnobTargets(static_cast<size_t>(kIdx), primaryId, secondaryId);
         if (isParamMenuTrigger(e)) {
             menuSuppressedDrag_ = true;
             const auto& kl = knobs_[static_cast<size_t>(kIdx)];
-            const auto& pid = params::kPanelKnobs[static_cast<size_t>(kIdx)].id;
-            lastPopupParamId_ = pid;
+            lastPopupParamId_ = primaryId;
             if (!suppressNativePopup_) {
                 const auto area = juce::Rectangle<float>(kl.diameter, kl.diameter).withCentre({ kl.cx, kl.cy });
-                showParamContextMenu(proc_, look_, *this, logicalToScreen(area), pid);
+                showParamContextMenu(proc_, look_, *this, logicalToScreen(area), primaryId);
             }
             return;
         }
+        endActiveKnobDrag();
         dragKind_ = DragKind::Knob;
         activeIndex_ = kIdx;
+        activePrimaryId_ = primaryId;
+        activeSecondaryId_ = secondaryId;
         dragStartY_ = e.position.y;
         dragStartVal_ = knobNormalized(static_cast<size_t>(kIdx));
-        proc_.uiBeginParamGesture(params::kPanelKnobs[static_cast<size_t>(kIdx)].id);
+        proc_.uiBeginParamGesture(activePrimaryId_);
+        if (activeSecondaryId_ != nullptr)
+            proc_.uiBeginParamGesture(activeSecondaryId_);
         repaint();
         return;
     }
@@ -835,7 +1003,8 @@ void VirusAPanel::mouseDrag(const juce::MouseEvent& e) {
     const float dy = dragStartY_ - e.position.y;
 
     if (dragKind_ == DragKind::Knob && activeIndex_ >= 0) {
-        setKnobNormalized(static_cast<size_t>(activeIndex_), dragStartVal_ + dy * sens);
+        setKnobNormalized(static_cast<size_t>(activeIndex_), dragStartVal_ + dy * sens,
+                          activePrimaryId_, activeSecondaryId_);
         return;
     }
     if (dragKind_ == DragKind::PitchWheel) {
@@ -877,8 +1046,9 @@ void VirusAPanel::mouseDrag(const juce::MouseEvent& e) {
 }
 
 void VirusAPanel::mouseUp(const juce::MouseEvent&) {
-    if (dragKind_ == DragKind::Knob && activeIndex_ >= 0)
-        proc_.uiEndParamGesture(params::kPanelKnobs[static_cast<size_t>(activeIndex_)].id);
+    const bool hadDrag = (dragKind_ != DragKind::None);
+    if (dragKind_ == DragKind::Knob)
+        endActiveKnobDrag();
     if (dragKind_ == DragKind::Switch && activeIndex_ >= 0) {
         localSwitchDown_[static_cast<size_t>(activeIndex_)] = false;
         proc_.uiSetSwitch(switches_[static_cast<size_t>(activeIndex_)].hwSwitch, false);
@@ -895,7 +1065,6 @@ void VirusAPanel::mouseUp(const juce::MouseEvent&) {
             proc_.uiAftertouch(0.0f);
         }
     }
-    const bool hadDrag = (dragKind_ != DragKind::None);
     dragKind_ = DragKind::None;
     activeIndex_ = -1;
     menuSuppressedDrag_ = false;
@@ -909,10 +1078,22 @@ void VirusAPanel::mouseDoubleClick(const juce::MouseEvent& e) {
     const auto pt = toLogical(e.position);
     const int kIdx = hitTestKnobLogical(pt);
     if (kIdx >= 0) {
-        const auto& kd = params::kPanelKnobs[static_cast<size_t>(kIdx)];
-        proc_.uiBeginParamGesture(kd.id);
-        setKnobNormalized(static_cast<size_t>(kIdx), static_cast<float>(kd.defaultVal) / 127.0f);
-        proc_.uiEndParamGesture(kd.id);
+        // End any gesture opened by click-2 mouseDown before resetting so gestures never nest or drift.
+        endActiveKnobDrag();
+        const char* primaryId = nullptr;
+        const char* secondaryId = nullptr;
+        resolveKnobTargets(static_cast<size_t>(kIdx), primaryId, secondaryId);
+        auto* pPrimary = proc_.apvts().getParameter(primaryId);
+        const float defNorm = (pPrimary != nullptr)
+            ? pPrimary->getDefaultValue()
+            : (static_cast<float>(params::kPanelKnobs[static_cast<size_t>(kIdx)].defaultVal) / 127.0f);
+        proc_.uiBeginParamGesture(primaryId);
+        if (secondaryId != nullptr)
+            proc_.uiBeginParamGesture(secondaryId);
+        setKnobNormalized(static_cast<size_t>(kIdx), defNorm, primaryId, secondaryId);
+        proc_.uiEndParamGesture(primaryId);
+        if (secondaryId != nullptr)
+            proc_.uiEndParamGesture(secondaryId);
         return;
     }
     if (pitchWheelRect_.expanded(6.0f).contains(pt)) {
@@ -929,6 +1110,8 @@ void VirusAPanel::mouseDoubleClick(const juce::MouseEvent& e) {
 void VirusAPanel::mouseWheelMove(const juce::MouseEvent& e, const juce::MouseWheelDetails& wheel) {
     if (!scrollWheelEnabled_ || std::abs(wheel.deltaY) < 1e-5f)
         return;
+    if (dragKind_ == DragKind::Knob)
+        return;
     const auto pt = toLogical(e.position);
     // PITCH wheel intentionally ignores scroll wheel so spring-return never jitters.
     if (pitchWheelRect_.expanded(6.0f).contains(pt))
@@ -943,11 +1126,18 @@ void VirusAPanel::mouseWheelMove(const juce::MouseEvent& e, const juce::MouseWhe
     }
     const int kIdx = hitTestKnobLogical(pt);
     if (kIdx >= 0) {
+        const char* primaryId = nullptr;
+        const char* secondaryId = nullptr;
+        resolveKnobTargets(static_cast<size_t>(kIdx), primaryId, secondaryId);
         const float step = e.mods.isShiftDown() ? (1.0f / 127.0f) : 0.04f;
-        const char* id = params::kPanelKnobs[static_cast<size_t>(kIdx)].id;
-        proc_.uiBeginParamGesture(id);
-        setKnobNormalized(static_cast<size_t>(kIdx), knobNormalized(static_cast<size_t>(kIdx)) + dir * step);
-        proc_.uiEndParamGesture(id);
+        proc_.uiBeginParamGesture(primaryId);
+        if (secondaryId != nullptr)
+            proc_.uiBeginParamGesture(secondaryId);
+        setKnobNormalized(static_cast<size_t>(kIdx), knobNormalized(static_cast<size_t>(kIdx)) + dir * step,
+                          primaryId, secondaryId);
+        proc_.uiEndParamGesture(primaryId);
+        if (secondaryId != nullptr)
+            proc_.uiEndParamGesture(secondaryId);
     }
 }
 
@@ -1004,8 +1194,8 @@ void VirusAPanel::releaseAllPerformanceInputs() {
         lastAftertouch_ = 0.0f;
         proc_.uiAftertouch(0.0f);
     }
-    if (dragKind_ == DragKind::Knob && activeIndex_ >= 0) {
-        proc_.uiEndParamGesture(params::kPanelKnobs[static_cast<size_t>(activeIndex_)].id);
+    if (dragKind_ == DragKind::Knob) {
+        endActiveKnobDrag();
         changed = true;
     }
     if (dragKind_ == DragKind::Switch && activeIndex_ >= 0) {
@@ -1057,10 +1247,17 @@ void VirusAPanel::focusLost(FocusChangeType) {
 
 juce::String VirusAPanel::getTooltip() {
     if (hoverKnob_ >= 0 && hoverKnob_ < static_cast<int>(params::kPanelKnobs.size())) {
-        const auto& kd = params::kPanelKnobs[static_cast<size_t>(hoverKnob_)];
-        if (auto* p = proc_.apvts().getParameter(kd.id))
-            return juce::String(kd.name) + ": " + p->getCurrentValueAsText();
-        return kd.name;
+        const char* primaryId = nullptr;
+        const char* secondaryId = nullptr;
+        resolveKnobTargets(static_cast<size_t>(hoverKnob_), primaryId, secondaryId);
+        if (auto* p = proc_.apvts().getParameter(primaryId)) {
+            const float effNorm = paramNormalizedEffective(primaryId, p->getValue());
+            juce::String title = p->getName(64);
+            if (secondaryId != nullptr)
+                title += " (F1+F2)";
+            return title + ": " + p->getText(effNorm, 32);
+        }
+        return params::kPanelKnobs[static_cast<size_t>(hoverKnob_)].name;
     }
     if (hoverSwitch_ >= 0 && hoverSwitch_ < static_cast<int>(switches_.size())) {
         const auto& sw = switches_[static_cast<size_t>(hoverSwitch_)];
