@@ -803,6 +803,74 @@ int main() {
                 diff = std::max(diff, std::abs(tL[i] - tR[i]));
             check(uniOn && uniMod && uniV && uniD && uniS && diff > 1e-3f,
                   "Analog Unison Ensemble APVTS parameters and stereo DSP verified");
+
+            if (proc->getUiSnapshot().booted) {
+                OpenVirusAProcessor relProc;
+                relProc.setPlayConfigDetails(0, 2, 48000.0, 480);
+                relProc.prepareToPlay(48000.0, 480);
+                if (auto* uOn = relProc.apvts().getParameter("openam_unison_on"))
+                    uOn->setValueNotifyingHost(1.0f);
+                if (auto* uVoices = relProc.apvts().getParameter("openam_unison_voices"))
+                    uVoices->setValueNotifyingHost(uVoices->convertTo0to1(6.0f));
+
+                juce::AudioBuffer<float> win(relProc.getTotalNumOutputChannels(), 480);
+                auto stepWin = [&](juce::MidiBuffer& midi, float* outPeak) {
+                    win.clear();
+                    relProc.processBlock(win, midi);
+                    midi.clear();
+                    if (outPeak != nullptr)
+                        *outPeak = std::max(*outPeak, std::max(win.getMagnitude(0, 0, 480), win.getMagnitude(1, 0, 480)));
+                    const float rL = win.getRMSLevel(0, 0, 480);
+                    const float rR = win.getRMSLevel(1, 0, 480);
+                    return std::sqrt(0.5f * (rL * rL + rR * rR));
+                };
+
+                juce::MidiBuffer midi;
+                midi.addEvent(juce::MidiMessage::controllerEvent(1, 32, 0), 0);
+                midi.addEvent(juce::MidiMessage::programChange(1, 127), 0);
+                std::vector<float> pcSettle(25);
+                std::generate(pcSettle.begin(), pcSettle.end(), [&] { return stepWin(midi, nullptr); });
+
+                midi.addEvent(juce::MidiMessage::controllerEvent(1, 113, 0), 0);
+                midi.addEvent(juce::MidiMessage::controllerEvent(1, 40, 127), 0);
+                midi.addEvent(juce::MidiMessage::controllerEvent(1, 54, 127), 0);
+                midi.addEvent(juce::MidiMessage::controllerEvent(1, 56, 64), 0);
+                midi.addEvent(juce::MidiMessage::controllerEvent(1, 61, 127), 0);
+                midi.addEvent(juce::MidiMessage::controllerEvent(1, 63, 64), 0);
+                std::vector<float> ccSettle(10);
+                std::generate(ccSettle.begin(), ccSettle.end(), [&] { return stepWin(midi, nullptr); });
+
+                midi.addEvent(juce::MidiMessage::noteOn(1, 60, juce::uint8(100)), 0);
+                std::vector<float> holdRms(50);
+                std::generate(holdRms.begin(), holdRms.end(), [&] { return stepWin(midi, nullptr); });
+                const float sustainRms = 0.25f * (holdRms[46] + holdRms[47] + holdRms[48] + holdRms[49]);
+
+                midi.addEvent(juce::MidiMessage::noteOff(1, 60), 0);
+                std::vector<float> relRms(400);
+                int winIdx = 0;
+                float tailPeak = 0.0f;
+                std::generate(relRms.begin(), relRms.end(), [&] {
+                    float* pkPtr = (winIdx >= 380) ? &tailPeak : nullptr;
+                    ++winIdx;
+                    return stepWin(midi, pkPtr);
+                });
+
+                auto toDb = [sustainRms](float rms) {
+                    return 20.0f * std::log10(std::max(rms, 1.0e-9f) / std::max(sustainRms, 1.0e-9f));
+                };
+                const int deepTailWins = static_cast<int>(std::count_if(relRms.begin(), relRms.end(), [&](float rms) {
+                    const float db = toDb(rms);
+                    return db >= -80.0f && db <= -55.0f;
+                }));
+                const bool hasCliff = std::adjacent_find(relRms.begin(), relRms.end(), [&](float prev, float next) {
+                    const float prevDb = toDb(prev);
+                    const float dropDb = prevDb - toDb(next);
+                    if (prevDb > -38.0f && next < 1.0e-4f) return true;
+                    return prevDb > -75.0f && dropDb > 12.0f;
+                }) != relRms.end();
+                check(sustainRms > 0.01f && !hasCliff && deepTailWins >= 20 && tailPeak < 1.0e-4f,
+                      "A127 dry saw + 6v AnalogUnisonEnsemble release fades smoothly through -55..-80 dB to silence");
+            }
         }
         (void)tmpDb.deleteFile();
     }
