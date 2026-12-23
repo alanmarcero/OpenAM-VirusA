@@ -128,6 +128,7 @@ private:
     enum class DragKind : uint8_t {
         None,
         Knob,
+        UnisonKnob,
         Switch,
         PitchWheel,
         ModWheel,
@@ -144,6 +145,10 @@ private:
     void drawKnobLabels(juce::Graphics& g) const;
     void drawSwitchLabels(juce::Graphics& g) const;
     void drawLedLabels(juce::Graphics& g) const;
+    void drawAnalogUnisonModule(juce::Graphics& g) const;
+    int hitTestUnisonKnobLogical(juce::Point<float> pt) const noexcept;
+    static const char* unisonKnobParamId(int idx) noexcept;
+    void openUnisonModelMenu();
 
     juce::Point<float> toLogical(juce::Point<float> pt) const noexcept;
     juce::Rectangle<int> logicalToScreen(juce::Rectangle<float> r) const;
@@ -184,6 +189,14 @@ private:
     juce::Rectangle<float> keybedRect_;
     juce::Rectangle<float> lcdBezelRect_;
     juce::Rectangle<float> demoHitRect_;
+    juce::Rectangle<float> unisonPlaqueRect_;
+    juce::Rectangle<float> unisonZoneRect_;
+    juce::Rectangle<float> unisonOnBtnRect_;
+    juce::Rectangle<float> unisonModelBtnRect_;
+    std::array<juce::Point<float>, 3> unisonKnobCenters_{};
+    std::array<float, 3> lastUnisonKnobVisual_{ -1.0f, -1.0f, -1.0f };
+    bool lastUnisonOnVisual_ = false;
+    int lastUnisonModelVisual_ = -1;
     std::array<juce::Rectangle<float>, 7> zoneRects_{};
 
     juce::Image backdropCache_;
@@ -200,11 +213,14 @@ private:
     float lastAftertouch_ = 0.0f;
 
     int hoverKnob_ = -1;
+    int hoverUnisonKnob_ = -1;
     int hoverSwitch_ = -1;
     int hoverNote_ = -1;
     bool hoverPitch_ = false;
     bool hoverMod_ = false;
     bool hoverDemo_ = false;
+    bool hoverUnisonOn_ = false;
+    bool hoverUnisonModel_ = false;
 
     std::array<bool, 25> qwertyHeld_{};
     std::array<bool, 27> localSwitchDown_{};

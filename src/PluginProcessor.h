@@ -10,6 +10,7 @@
 #include "hw/VirusAHwMap.h"
 #include "hw/VirusARomLoader.h"
 #include "suite/AbSlots.h"
+#include "suite/AnalogUnisonEnsemble.h"
 #include "suite/ExtendedSettings.h"
 #include "suite/ExtendedSettingsDialog.h"
 #include "suite/LastSessionState.h"
@@ -88,7 +89,7 @@ public:
 
     // AudioProcessor overrides
     void prepareToPlay(double sampleRate, int samplesPerBlock) override;
-    void releaseResources() override {}
+    void releaseResources() override;
     void reset() override;
     bool isBusesLayoutSupported(const BusesLayout& layouts) const override;
     void processBlock(juce::AudioBuffer<float>&, juce::MidiBuffer&) override;
@@ -320,6 +321,7 @@ private:
     suite::ExtendedSettings extSettings_;
     mutable suite::TripleBuffer<suite::RtSettings> rtSettings_;
     suite::MtsEspClient mtsEsp_;
+    suite::AnalogUnisonEnsemble analogUnison_;
     suite::SafetyLimiter safetyLimiter_;
     suite::PostFxRack postFx_;
     suite::MidiOutFramer<8192> midiOutFramer_;
@@ -429,6 +431,13 @@ private:
     std::array<const MidiCcMapping::Entry*, kNumKnobParams> knobCcEntries_{};
     std::array<const MidiCcMapping::Entry*, kNumDeepParams> deepCcEntries_{};
     std::array<const MidiCcMapping::Entry*, kNumCtrlParams> ctrlCcEntries_{};
+    const MidiCcMapping::Entry* ccUnisonOn_ = nullptr;
+    const MidiCcMapping::Entry* ccUnisonModel_ = nullptr;
+    const MidiCcMapping::Entry* ccUnisonVoices_ = nullptr;
+    const MidiCcMapping::Entry* ccUnisonDetune_ = nullptr;
+    const MidiCcMapping::Entry* ccUnisonSpread_ = nullptr;
+    const MidiCcMapping::Entry* ccUnisonBody_ = nullptr;
+    const MidiCcMapping::Entry* ccUnisonVintage_ = nullptr;
     // Written exclusively by audio thread; read atomically by message thread for lock checks.
     std::array<std::atomic<int>, kNumKnobParams> lastKnobSent_{};
     std::array<std::atomic<int>, kNumDeepParams> lastDeepSent_{};

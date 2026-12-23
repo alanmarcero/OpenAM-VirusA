@@ -14,7 +14,7 @@
 
 namespace virusa {
 
-// Complete Access Virus A hardware board:
+// Complete Virus A hardware board:
 // Siemens SAB 80C535-N (12 MHz) + Motorola DSP56303 (66 MHz) + 512 KB AM29F040 Flash
 // + 32 KB system RAM + 128 KB battery-backed SRAM (4 x 32 KB banks) + 4-bit HD44780 2x16 LCD
 // + 4x8 switch matrix (27 buttons) + 7x8 LED matrix (50 LEDs) + 2 DSP PWM LFO Rate LEDs

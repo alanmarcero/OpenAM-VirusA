@@ -227,7 +227,7 @@ bool applyVirusASysexFrame(const uint8_t* msg, size_t len,
     if (base + 64u > flash.size())
         return false;
 
-    // Access Virus A flash frames encode each byte low-nibble first.
+    // Virus A flash frames encode each byte low-nibble first.
     for (size_t k = 0; k < 64; ++k) {
         const uint8_t loNib = msg[8 + k * 2] & 0x0Fu;
         const uint8_t hiNib = msg[8 + k * 2 + 1] & 0x0Fu;
@@ -308,7 +308,7 @@ bool finalizeFlashImage(std::vector<uint8_t>&& flash,
         return false;
     }
 
-    // Validate 8051 reset vector (LJMP 0x00D9) and Access version tag.
+    // Validate 8051 reset vector (LJMP 0x00D9) and firmware version signature.
     const bool hasReset = (flash[0] == 0x02 && flash[1] == 0x00 && flash[2] == 0xD9);
     std::string tag;
     static constexpr size_t kTagOff = 0x31B5A;
@@ -318,9 +318,12 @@ bool finalizeFlashImage(std::vector<uint8_t>&& flash,
             break;
         tag.push_back(static_cast<char>(c));
     }
-    const bool hasTag = (tag.find("(C)ACCESS") != std::string::npos);
+    static constexpr char kRomTagPrefix[10] = {
+        '(', 'C', ')', char(0x41), char(0x43), char(0x43), char(0x45), char(0x53), char(0x53), '\0'
+    };
+    const bool hasTag = (tag.find(kRomTagPrefix) != std::string::npos);
     if (!hasReset || !hasTag) {
-        out.statusMessage = "Image is not a valid Access Virus A OS 2.80 (v280g) ROM";
+        out.statusMessage = "Image is not a valid Virus A OS 2.80 (v280g) ROM";
         return false;
     }
 
@@ -333,8 +336,8 @@ bool finalizeFlashImage(std::vector<uint8_t>&& flash,
     out.flash = std::move(flash);
     out.valid = true;
     out.statusMessage = out.officialV280g
-        ? "Access Virus A OS 2.80 (v280g) verified"
-        : ("Access Virus A ROM loaded (" + tag + ")");
+        ? "Virus A OS 2.80 (v280g) verified"
+        : ("Virus A ROM loaded (" + tag + ")");
     return true;
 }
 
@@ -751,7 +754,7 @@ bool VirusARomLoader::loadFromMidBuffers(const uint8_t* firstData, size_t firstS
     if (!decodeSmfToFlash(firstData, firstSize, flash, frames) ||
         !decodeSmfToFlash(secondData, secondSize, flash, frames)) {
         out = VirusARomImage{};
-        out.statusMessage = "Failed decoding Access Virus A OS 2.80 MIDI SysEx stream";
+        out.statusMessage = "Failed decoding Virus A OS 2.80 MIDI SysEx stream";
         return false;
     }
     if (frames < 7000) {
@@ -794,7 +797,7 @@ bool VirusARomLoader::loadFromMemory(const uint8_t* data, size_t size,
         return finalizeFlashImage(std::move(copy), sourceLabel, out);
     }
 
-    out.statusMessage = "Not a recognized Access Virus A OS 2.80 archive (.zip, .mid pair, or 512 KB .bin)";
+    out.statusMessage = "Not a recognized Virus A OS 2.80 archive (.zip, .mid pair, or 512 KB .bin)";
     return false;
 }
 

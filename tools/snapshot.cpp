@@ -132,7 +132,7 @@ int main(int argc, char** argv) {
     editor->panel().setSnapshotOverride(baseSnap, true);
     editor->siliconDrawer().setSnapshot(baseSnap);
 
-    // 1. Hero preview.png (1840x760 panoramic 2.42:1 Access Virus A Keyboard)
+    // 1. Hero preview.png (panoramic Virus A Keyboard)
     const auto hero = renderComponent(*editor, 1.0f);
     if (!savePng(hero, outDir.getChildFile("preview.png"))) {
         std::fprintf(stderr, "[FAIL] Could not write preview.png\n");

@@ -136,7 +136,7 @@ OpenVirusAEditor::OpenVirusAEditor(OpenVirusAProcessor& proc)
       siliconDrawer_(look_) {
     setLookAndFeel(&look_);
     setTitle("OpenAM-VirusA");
-    setDescription("Hardware-emulated Access Virus A Keyboard (OS 2.80)");
+    setDescription("Hardware-emulated Virus A Keyboard (OS 2.80)");
     setWantsKeyboardFocus(true);
 
     addAndMakeVisible(panel_);
@@ -815,7 +815,7 @@ void OpenVirusAEditor::toggleSettingsDialog() {
 
 void OpenVirusAEditor::promptLoadRom() {
     activeChooser_ = std::make_unique<juce::FileChooser>(
-        "Select Access Virus A OS 2.80 ROM (.zip / .mid / .bin)",
+        "Select Virus A OS 2.80 ROM (.zip / .mid / .bin)",
         juce::File::getSpecialLocation(juce::File::userDocumentsDirectory),
         "*.zip;*.mid;*.smf;*.bin;*.rom");
     auto safe = juce::Component::SafePointer<OpenVirusAEditor>(this);
@@ -834,7 +834,7 @@ void OpenVirusAEditor::promptLoadRom() {
 
 void OpenVirusAEditor::promptImportSysex() {
     activeChooser_ = std::make_unique<juce::FileChooser>(
-        "Import Access Virus A SysEx (.syx)",
+        "Import Virus A SysEx (.syx)",
         juce::File::getSpecialLocation(juce::File::userDocumentsDirectory),
         "*.syx");
     auto safe = juce::Component::SafePointer<OpenVirusAEditor>(this);
@@ -853,7 +853,7 @@ void OpenVirusAEditor::promptImportSysex() {
 
 void OpenVirusAEditor::promptExportSysex() {
     activeChooser_ = std::make_unique<juce::FileChooser>(
-        "Export Access Virus A Single Patch (.syx)",
+        "Export Virus A Single Patch (.syx)",
         juce::File::getSpecialLocation(juce::File::userDocumentsDirectory).getChildFile("virusa-patch.syx"),
         "*.syx");
     auto safe = juce::Component::SafePointer<OpenVirusAEditor>(this);
@@ -874,7 +874,7 @@ void OpenVirusAEditor::promptExportZip() {
         : juce::String();
     const juce::String defaultName = safeLeaf.isNotEmpty() ? (safeLeaf + ".zip") : "virusa-bank.zip";
     activeChooser_ = std::make_unique<juce::FileChooser>(
-        "Export Access Virus A Patch Bank (.zip)",
+        "Export Virus A Patch Bank (.zip)",
         juce::File::getSpecialLocation(juce::File::userDocumentsDirectory).getChildFile(defaultName),
         "*.zip");
     auto safe = juce::Component::SafePointer<OpenVirusAEditor>(this);

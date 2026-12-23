@@ -44,7 +44,7 @@ struct KnobDef {
     bool        bipolar;
 };
 
-// All 32 front-panel knobs on the 1997 Access Virus A.
+// All 32 front-panel knobs on the 1997 Virus A.
 // Note: Master Volume is analog post-DAC; Value and Definable 1/2 are context-sensitive ADC pots.
 inline constexpr std::array<KnobDef, 32> kPanelKnobs = {{
     // Left charcoal column (3)
@@ -223,7 +223,7 @@ inline const char* categoryName(uint8_t idx) noexcept {
     return "Off";
 }
 
-// Build an 11-byte Access Virus A OS 2.80 parameter-change SysEx message.
+// Build an 11-byte Virus A OS 2.80 parameter-change SysEx message.
 inline std::array<uint8_t, 11> makeParamSysex(SysExPage page, uint8_t part,
                                               uint8_t paramIdx, uint8_t value,
                                               uint8_t deviceId = 0x10) noexcept {
@@ -238,7 +238,7 @@ inline std::array<uint8_t, 11> makeParamSysex(SysExPage page, uint8_t part,
     };
 }
 
-// True for an 11-byte Access Virus A parameter-change SysEx message (Page A/B/C: 0x70..0x72).
+// True for an 11-byte Virus A parameter-change SysEx message (Page A/B/C: 0x70..0x72).
 inline bool isVirusParamChangeSysex(const uint8_t* data, size_t size) noexcept {
     if (data == nullptr || size != 11u)
         return false;
@@ -288,14 +288,14 @@ inline std::vector<uint8_t> makeDumpSysex(uint8_t cmdByte, uint8_t bankByte, uin
 
 } // namespace detail
 
-// Write a 267-byte Access Virus A Single Dump SysEx frame into a caller buffer (zero heap alloc).
+// Write a 267-byte Virus A Single Dump SysEx frame into a caller buffer (zero heap alloc).
 inline bool writeSingleDumpSysex(uint8_t bankByte, uint8_t progByte,
                                  const uint8_t patch256[256], uint8_t out267[267],
                                  uint8_t deviceId = 0x10) noexcept {
     return detail::writeDumpSysex(0x10u, bankByte, progByte, patch256, out267, deviceId);
 }
 
-// Build a 267-byte Access Virus A Single Dump SysEx frame, preserving Page A #0
+// Build a 267-byte Virus A Single Dump SysEx frame, preserving Page A #0
 // (Sound Version Number) and all reserved bytes verbatim.
 inline std::vector<uint8_t> makeSingleDumpSysex(uint8_t bankByte, uint8_t progByte,
                                                 const uint8_t patch256[256],
@@ -303,14 +303,14 @@ inline std::vector<uint8_t> makeSingleDumpSysex(uint8_t bankByte, uint8_t progBy
     return detail::makeDumpSysex(0x10u, bankByte, progByte, patch256, deviceId);
 }
 
-// Build a 267-byte Access Virus A Multi Dump SysEx frame (command 0x11; bank 0x00=edit, 0x01=Multi bank).
+// Build a 267-byte Virus A Multi Dump SysEx frame (command 0x11; bank 0x00=edit, 0x01=Multi bank).
 inline std::vector<uint8_t> makeMultiDumpSysex(uint8_t bankByte, uint8_t progByte,
                                                const uint8_t multi256[256],
                                                uint8_t deviceId = 0x10) {
     return detail::makeDumpSysex(0x11u, bankByte, progByte, multi256, deviceId);
 }
 
-// Parse a 267-byte Access Virus A Single Dump SysEx message (returns true if valid).
+// Parse a 267-byte Virus A Single Dump SysEx message (returns true if valid).
 inline bool parseSingleDumpSysex(const uint8_t* data, size_t len,
                                  uint8_t& outBank, uint8_t& outProg,
                                  uint8_t outPatch256[256]) noexcept {
