@@ -193,10 +193,10 @@ const std::array<BundledBankSpec, 2>& bundledBanks() noexcept {
             -2,
         },
         {
-            "alan_m_moog_ti",
-            "Alan M: Moog + TI",
-            virusapresets::Alan_M_VirusA_Bank_B_Moog_TI_syx,
-            virusapresets::Alan_M_VirusA_Bank_B_Moog_TI_syxSize,
+            "alan_m_phatty_ti",
+            "Alan M: Phatty + TI",
+            virusapresets::Alan_M_VirusA_Bank_B_Phatty_TI_syx,
+            virusapresets::Alan_M_VirusA_Bank_B_Phatty_TI_syxSize,
             -1,
         },
     }};
@@ -419,6 +419,30 @@ juce::AudioProcessorValueTreeState::ParameterLayout OpenVirusAProcessor::createP
             static_cast<int>(c.minVal), static_cast<int>(c.maxVal), static_cast<int>(c.defaultVal)));
     }
     layout.add(std::move(deepGrp));
+
+    auto unisonGrp = std::make_unique<juce::AudioProcessorParameterGroup>("grp_unison", "Analog Unison", "|");
+    unisonGrp->addChild(std::make_unique<juce::AudioParameterBool>(
+        juce::ParameterID{ "openam_unison_on", 1 }, "Analog Unison", false));
+    unisonGrp->addChild(std::make_unique<juce::AudioParameterChoice>(
+        juce::ParameterID{ "openam_unison_model", 1 }, "Unison Model",
+        juce::StringArray{ "Classic", "Analog 60%", "Analog Full" }, 1));
+    unisonGrp->addChild(std::make_unique<juce::AudioParameterInt>(
+        juce::ParameterID{ "openam_unison_voices", 1 }, "Unison Voices", 2, 12, 4));
+    unisonGrp->addChild(std::make_unique<juce::AudioParameterFloat>(
+        juce::ParameterID{ "openam_unison_detune", 1 }, "Unison Detune",
+        juce::NormalisableRange<float>(0.0f, 50.0f, 0.1f), 14.0f,
+        juce::AudioParameterFloatAttributes().withStringFromValueFunction(
+            [](float v, int) { return juce::String(v, 1) + " ct"; })));
+    unisonGrp->addChild(std::make_unique<juce::AudioParameterFloat>(
+        juce::ParameterID{ "openam_unison_spread", 1 }, "Unison Spread",
+        juce::NormalisableRange<float>(0.0f, 100.0f, 0.1f), 75.0f,
+        juce::AudioParameterFloatAttributes().withStringFromValueFunction(
+            [](float v, int) { return juce::String(juce::roundToInt(v)) + "%"; })));
+    unisonGrp->addChild(std::make_unique<juce::AudioParameterBool>(
+        juce::ParameterID{ "openam_unison_body", 1 }, "Unison Body Anchor", true));
+    unisonGrp->addChild(std::make_unique<juce::AudioParameterBool>(
+        juce::ParameterID{ "openam_unison_vintage", 1 }, "Unison Vintage Drift", true));
+    layout.add(std::move(unisonGrp));
     return layout;
 }
 
@@ -454,6 +478,13 @@ OpenVirusAProcessor::OpenVirusAProcessor()
         lastCtrlSent_[i].store(-1, std::memory_order_relaxed);
         pendingCtrlSync_[i].store(0, std::memory_order_relaxed);
     }
+    ccUnisonOn_ = midiCc_.findEntry(apvts_.getRawParameterValue("openam_unison_on"));
+    ccUnisonModel_ = midiCc_.findEntry(apvts_.getRawParameterValue("openam_unison_model"));
+    ccUnisonVoices_ = midiCc_.findEntry(apvts_.getRawParameterValue("openam_unison_voices"));
+    ccUnisonDetune_ = midiCc_.findEntry(apvts_.getRawParameterValue("openam_unison_detune"));
+    ccUnisonSpread_ = midiCc_.findEntry(apvts_.getRawParameterValue("openam_unison_spread"));
+    ccUnisonBody_ = midiCc_.findEntry(apvts_.getRawParameterValue("openam_unison_body"));
+    ccUnisonVintage_ = midiCc_.findEntry(apvts_.getRawParameterValue("openam_unison_vintage"));
 
     userBanksRoot_ = juce::File::getSpecialLocation(juce::File::userDocumentsDirectory)
                          .getChildFile("Alan Marcero")
@@ -470,6 +501,7 @@ OpenVirusAProcessor::OpenVirusAProcessor()
     lastTurboMidi_ = extSettings_.rt.turboMidi;
     midiOutWasEnabled_ = extSettings_.rt.midiOutEnabled;
     rtSettings_.publish(extSettings_.rt);
+    analogUnison_.prepare(hostSampleRate_);
     safetyLimiter_.prepare(hostSampleRate_);
     postFx_.prepare(hostSampleRate_);
     masterGainSmooth_.reset(hostSampleRate_, 0.005);
@@ -519,6 +551,7 @@ void OpenVirusAProcessor::prepareToPlay(double sampleRate, int samplesPerBlock) 
         deferredMidi_.ensureSize(4096);
         midiOutBytesUsed_ = 0;
 
+        analogUnison_.prepare(hostSampleRate_);
         safetyLimiter_.prepare(hostSampleRate_);
         auxDelay2_.reset();
         auxDelay3_.reset();
@@ -536,8 +569,16 @@ void OpenVirusAProcessor::prepareToPlay(double sampleRate, int samplesPerBlock) 
     setLatencySamples(totalLatencySamples(prepMode));
 }
 
+void OpenVirusAProcessor::releaseResources() {
+    std::lock_guard<std::mutex> lk(boardMutex_);
+    analogUnison_.reset();
+    safetyLimiter_.reset();
+    postFx_.reset();
+}
+
 void OpenVirusAProcessor::reset() {
     std::lock_guard<std::mutex> lk(boardMutex_);
+    analogUnison_.reset();
     safetyLimiter_.reset();
     auxDelay2_.reset();
     auxDelay3_.reset();
@@ -863,6 +904,14 @@ void OpenVirusAProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::M
         bridge.setMetronomeBpm(bpm);
 
     masterGainSmooth_.setTargetValue(currentMasterGain());
+    suite::AnalogUnisonEnsemble::Params uniP;
+    uniP.enabled = midiCc_.valueFor(ccUnisonOn_) > 0.5f;
+    uniP.model = std::clamp(static_cast<int>(std::lround(midiCc_.valueFor(ccUnisonModel_))), 0, 2);
+    uniP.voices = std::clamp(static_cast<int>(std::lround(midiCc_.valueFor(ccUnisonVoices_))), 2, 12);
+    uniP.detuneCents = std::clamp(midiCc_.valueFor(ccUnisonDetune_), 0.0f, 50.0f);
+    uniP.spread = std::clamp(midiCc_.valueFor(ccUnisonSpread_) * 0.01f, 0.0f, 1.0f);
+    uniP.body = midiCc_.valueFor(ccUnisonBody_) > 0.5f ? 1.0f : 0.0f;
+    uniP.vintage = midiCc_.valueFor(ccUnisonVintage_) > 0.5f ? 1.0f : 0.0f;
 
     const bool canRender = (totalCh > 0 && dst1L != nullptr && board_.isBooted());
     if (canRender) {
@@ -890,6 +939,7 @@ void OpenVirusAProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::M
                 if (dst3R != nullptr) c3R[i] *= kMasterMakeupGain;
             }
 
+            analogUnison_.process(c1L, c1R, chunk, uniP);
             postFx_.process(c1L, c1R, chunk, rt.postFx, bpm);
             const bool lookahead = (safetyLimiter_.mode() == suite::SafetyLimiter::Mode::Lookahead);
             safetyLimiter_.process(c1L, c1R, chunk);
@@ -1522,9 +1572,12 @@ void OpenVirusAProcessor::applyChannelPanicLocked(uint8_t channel0to15, int cc) 
     const uint8_t ccMsg[3] = { static_cast<uint8_t>(0xB0u | ch), static_cast<uint8_t>(cc & 0x7F), 0 };
     board_.pushMidiMessage(cc64, 3);
     board_.pushMidiMessage(ccMsg, 3);
+    if (cc == 120)
+        analogUnison_.reset();
 }
 
 void OpenVirusAProcessor::applyPanicLocked() {
+    analogUnison_.reset();
     releaseTrackedNotesLocked(-1);
     applyMidiResetAllControllersLocked();
     // Use reset() rather than allNotesOff(0) so post-panic notes are never killed on the next block.

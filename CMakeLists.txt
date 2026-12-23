@@ -1,4 +1,4 @@
-# OpenAM-VirusA: Hardware-Accurate Access Virus A Keyboard (OS 2.80) VST3 / AU / CLAP / LV2 / Standalone
+# OpenAM-VirusA: Hardware-Accurate Virus A Keyboard (OS 2.80) VST3 / AU / CLAP / LV2 / Standalone
 cmake_minimum_required(VERSION 3.22)
 
 if(APPLE)
@@ -27,7 +27,8 @@ list(APPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/cmake")
 include(OpenAMSuite)
 include(CTest)
 
-option(OPENAM_VIRUSA_TRADEMARK_FREE "Replace VIRUS / access branding with OpenAM-VirusA" OFF)
+option(OPENAM_VIRUSA_DEBRAND "Use OpenAM / Virus A faceplate silkscreen branding" ON)
+option(OPENAM_VIRUSA_TRADEMARK_FREE "Use OpenAM / Virus A faceplate silkscreen branding" ON)
 set(OPENAM_VIRUSA_EMBED_ROM_PATH "" CACHE FILEPATH "Optional custom 512 KB Virus A ROM image to embed")
 option(OPENAMVIRUSA_BUILD_TESTS "Build standalone C++17 ROM, hardware & UI tests" ON)
 option(OPENAMVIRUSA_BUILD_PLUGIN "Build JUCE VST3 / AU / CLAP / LV2 / Standalone plugin" ON)
@@ -142,7 +143,7 @@ if(OPENAMVIRUSA_BUILD_PLUGIN)
         HEADER_NAME VirusAPresets.h
         SOURCES
             presets/Alan_M_VirusA_Bank_A_AllStars.syx
-            presets/Alan_M_VirusA_Bank_B_Moog_TI.syx)
+            presets/Alan_M_VirusA_Bank_B_Phatty_TI.syx)
     set_target_properties(OpenAMVirusAPresets PROPERTIES POSITION_INDEPENDENT_CODE ON)
 
     set(OPENAMVIRUSA_PLUGIN_SOURCES
@@ -153,10 +154,7 @@ if(OPENAMVIRUSA_BUILD_PLUGIN)
         src/ui/VirusADrawers.cpp
     )
 
-    set(VIRUSA_BRAND_DEF OPENAM_VIRUSA_TRADEMARK_FREE=0)
-    if(OPENAM_VIRUSA_TRADEMARK_FREE)
-        set(VIRUSA_BRAND_DEF OPENAM_VIRUSA_TRADEMARK_FREE=1)
-    endif()
+    set(VIRUSA_BRAND_DEF OPENAM_VIRUSA_DEBRAND=1 OPENAM_VIRUSA_TRADEMARK_FREE=1)
 
     target_sources(OpenAMVirusA PRIVATE ${OPENAMVIRUSA_PLUGIN_SOURCES})
     target_include_directories(OpenAMVirusA PRIVATE src)

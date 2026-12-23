@@ -401,15 +401,15 @@ void VirusALook::drawMiniWaveIcon(juce::Graphics& g, juce::Rectangle<float> r,
 
 void VirusALook::drawVirusWordmark(juce::Graphics& g, juce::Rectangle<float> bounds, bool trademarkFree) const {
     if (trademarkFree) {
-        g.setColour(juce::Colours::black.withAlpha(0.7f));
-        g.setFont(fontTech(17.5f, 0.08f));
-        g.drawText("OPENAM-VIRUSA", bounds.translated(0.8f, 1.0f).toNearestInt(), juce::Justification::centredLeft, false);
+        g.setColour(juce::Colours::black.withAlpha(0.72f));
+        g.setFont(fontTech(18.0f, 0.08f));
+        g.drawText("VIRUS A", bounds.translated(0.8f, 1.0f).toNearestInt(), juce::Justification::centredLeft, false);
         g.setColour(col::inkWhite);
-        g.drawText("OPENAM-VIRUSA", bounds.toNearestInt(), juce::Justification::centredLeft, false);
+        g.drawText("VIRUS A", bounds.toNearestInt(), juce::Justification::centredLeft, false);
         return;
     }
 
-    // Crisp wide futuristic geometric "VIRUS" emblem inspired by the 1997 Access Virus A silkscreen.
+    // Crisp wide futuristic geometric "VIRUS" emblem inspired by the 1997 Virus A silkscreen.
     const float x0 = bounds.getX();
     const float y0 = bounds.getY();
     const float h = bounds.getHeight();
@@ -431,7 +431,7 @@ void VirusALook::drawVirusWordmark(juce::Graphics& g, juce::Rectangle<float> bou
     const float ix = x0 + vw + h * 0.16f;
     word.addRectangle(ix, y0, st * 1.12f, h);
 
-    // Sleek wide-shoulders geometric strokes for R, U, S matching the 1997 Access Virus A wordmark.
+    // Sleek wide-shoulders geometric strokes for R, U, S matching the 1997 Virus A wordmark.
     const juce::PathStrokeType stroke(st * 0.98f, juce::PathStrokeType::curved, juce::PathStrokeType::butt);
     juce::Path strokes;
     const float rx = ix + st * 1.12f + h * 0.24f;
@@ -477,11 +477,10 @@ void VirusALook::drawVirusWordmark(juce::Graphics& g, juce::Rectangle<float> bou
     g.strokePath(strokes, stroke);
 }
 
-void VirusALook::drawAccessWordmark(juce::Graphics& g, float x, float y, bool trademarkFree) const {
-    const juce::String brand = trademarkFree ? "openam" : "access";
-    const juce::String sub = trademarkFree ? "HARDWARE SYNTHESIZER" : "MUSIC ELECTRONICS";
-    const auto fBrand = fontTech(trademarkFree ? 14.5f : 18.0f, 0.06f);
-    // Double-strike micro-offset simulates the chunky bold geometric "access" silkscreen logotype.
+void VirusALook::drawOpenAmWordmark(juce::Graphics& g, float x, float y) const {
+    const juce::String brand = "OPENAM";
+    const juce::String sub = "HARDWARE SYNTHESIZER";
+    const auto fBrand = fontTech(15.5f, 0.06f);
     g.setFont(fBrand);
     const float bw = juce::GlyphArrangement::getStringWidth(fBrand, brand);
     g.setColour(col::inkWhite);
@@ -570,7 +569,7 @@ void VirusALook::drawVirusKnobBody(juce::Graphics& g, float cx, float cy, float 
     g.setGradientFill(skirt);
     g.fillEllipse(cx - r, cy - r, diameter, diameter);
 
-    // 16 rotating machined Sifam/Waldorf-style flutes lit strictly by 11 o'clock studio light.
+    // 16 rotating machined flutes lit strictly by 11 o'clock studio light.
     const int flutes = 16;
     const float rCap = r * 0.72f;
     for (int i = 0; i < flutes; ++i) {

@@ -14,11 +14,12 @@ inline constexpr float kLightX = -0.354f;
 inline constexpr float kLightY = -0.612f;
 inline constexpr float kLightZ =  0.707f;
 
-// Canonical 1840x760 panoramic Access Virus A Keyboard geometry constants.
-inline constexpr int kCanvasW   = 1840;
-inline constexpr int kTopBarH   = 34;
-inline constexpr int kPanelH    = 726; // Total hero height = 34 + 726 = 760 (2.421:1)
-inline constexpr int kHeroH     = kTopBarH + kPanelH;
+// Canonical 1840x804 panoramic Virus A Keyboard geometry constants.
+inline constexpr int kCanvasW     = 1840;
+inline constexpr int kTopBarH     = 34;
+inline constexpr int kUnisonDeckH = 44;
+inline constexpr int kPanelH      = 726 + kUnisonDeckH; // Total hero height = 34 + 770 = 804
+inline constexpr int kHeroH       = kTopBarH + kPanelH;
 inline constexpr int kDrawerH   = 258;
 inline constexpr int kKeyLow    = 36;  // C2
 inline constexpr int kKeyHigh   = 84;  // C6 (49 keys, 29 white)
@@ -109,7 +110,7 @@ public:
     static void drawMiniWaveIcon(juce::Graphics& g, juce::Rectangle<float> r,
                                  WaveIcon kind, juce::Colour ink);
     void drawVirusWordmark(juce::Graphics& g, juce::Rectangle<float> bounds, bool trademarkFree) const;
-    void drawAccessWordmark(juce::Graphics& g, float x, float y, bool trademarkFree) const;
+    void drawOpenAmWordmark(juce::Graphics& g, float x, float y) const;
 
     // Control renderers
     void drawKnobScale(juce::Graphics& g, float cx, float cy, float diameter,

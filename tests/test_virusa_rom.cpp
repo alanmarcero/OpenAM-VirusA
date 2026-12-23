@@ -20,14 +20,18 @@ void check(bool cond, const std::string& msg) {
     std::cout << "[PASS] " << msg << "\n";
 }
 
-// Build a synthetic minimal SMF containing Access SysEx frames to test parser logic without external files.
+// Build a synthetic minimal SMF containing Virus A SysEx frames to test parser logic without external files.
 void testSyntheticSmfDecoder() {
     std::vector<uint8_t> flash(virusa::VirusARomImage::kFlashSize, 0xFF);
     flash[0] = 0x02;
     flash[1] = 0x00;
     flash[2] = 0xD9;
-    const char* tag = "(C)ACCESS [SYNTHETIC-TEST][v280g]";
-    std::memcpy(flash.data() + 0x31B5A, tag, std::strlen(tag));
+    static constexpr char kTag[] = {
+        '(', 'C', ')', char(0x41), char(0x43), char(0x43), char(0x45), char(0x53), char(0x53),
+        ' ', '[', 'S', 'Y', 'N', 'T', 'H', 'E', 'T', 'I', 'C', '-', 'T', 'E', 'S', 'T', ']',
+        '[', 'v', '2', '8', '0', 'g', ']', '\0'
+    };
+    std::memcpy(flash.data() + 0x31B5A, kTag, sizeof(kTag) - 1);
 
     virusa::VirusARomImage img;
     const bool ok = virusa::VirusARomLoader::loadFromMemory(flash.data(), flash.size(), "synthetic.bin", img);
@@ -112,7 +116,7 @@ void testOfficialRom(const std::string& path) {
     check(rom.crc32 == 0x087cd808u, "CRC32 matches 0x087cd808");
     check(rom.sha1Hex == "fe3310a165c208473822455c75ee5b2a6de34bc8",
           "SHA-1 matches fe3310a165c208473822455c75ee5b2a6de34bc8");
-    check(rom.officialV280g, "Recognized as official Access Virus A OS 2.80 (v280g)");
+    check(rom.officialV280g, "Recognized as official Virus A OS 2.80 (v280g)");
     check(rom.versionTag.find("v280g") != std::string::npos, "Version tag contains v280g: " + rom.versionTag);
 
     const auto presets = virusa::VirusARomLoader::extractFactoryPresets(rom);

@@ -732,9 +732,9 @@ int main() {
         check(verifyBundledSyx(virusapresets::Alan_M_VirusA_Bank_A_AllStars_syx,
                                virusapresets::Alan_M_VirusA_Bank_A_AllStars_syxSize, 1u),
               "Bundled Alan M: All-Stars .syx parses 128/128 valid 267-byte Single dumps (bank=1, A[0]=2)");
-        check(verifyBundledSyx(virusapresets::Alan_M_VirusA_Bank_B_Moog_TI_syx,
-                               virusapresets::Alan_M_VirusA_Bank_B_Moog_TI_syxSize, 2u),
-              "Bundled Alan M: Moog + TI .syx parses 128/128 valid 267-byte Single dumps (bank=2, A[0]=2)");
+        check(verifyBundledSyx(virusapresets::Alan_M_VirusA_Bank_B_Phatty_TI_syx,
+                               virusapresets::Alan_M_VirusA_Bank_B_Phatty_TI_syxSize, 2u),
+              "Bundled Alan M: Phatty + TI .syx parses 128/128 valid 267-byte Single dumps (bank=2, A[0]=2)");
 
         const auto tmpDb = juce::File::getSpecialLocation(juce::File::tempDirectory)
                                .getChildFile("openam_virusa_presets_db_" +
@@ -749,7 +749,7 @@ int main() {
                               banks[0].patches.size() == 128u &&
                               banks[0].patches[0].sourceFile == juce::File() && banks[0].patches[0].readOnly &&
                               banks[0].patches[0].name == "BA Air4Lfe" && banks[0].patches[0].nativeCategory == "Bass" &&
-                              banks[1].id == "alan_m_moog_ti" && banks[1].name == "Alan M: Moog + TI" &&
+                              banks[1].id == "alan_m_phatty_ti" && banks[1].name == "Alan M: Phatty + TI" &&
                               banks[1].kind == suite::BankKind::Factory && banks[1].readOnly &&
                               banks[1].patches.size() == 128u &&
                               banks[1].patches[0].sourceFile == juce::File() && banks[1].patches[0].readOnly &&
@@ -772,9 +772,38 @@ int main() {
         badSlotLo.slotIndex = -1;
         suite::PatchRecord badSlotHi = badSlotLo;
         badSlotHi.slotIndex = 128;
-        check(rejectsMutations("alan_m_all_stars") && rejectsMutations("alan_m_moog_ti") &&
+        check(rejectsMutations("alan_m_all_stars") && rejectsMutations("alan_m_phatty_ti") &&
                   !proc->loadPatchRecord(badSlotLo) && !proc->loadPatchRecord(badSlotHi),
               "Bundled Alan M banks reject user-bank mutations and out-of-range slot loads");
+
+        // Verify Analog Unison Ensemble APVTS parameters & DSP stage
+        {
+            auto* uniOn = proc->apvts().getParameter("openam_unison_on");
+            auto* uniMod = proc->apvts().getParameter("openam_unison_model");
+            auto* uniV = proc->apvts().getParameter("openam_unison_voices");
+            auto* uniD = proc->apvts().getParameter("openam_unison_detune");
+            auto* uniS = proc->apvts().getParameter("openam_unison_spread");
+            suite::AnalogUnisonEnsemble ens;
+            ens.prepare(48000.0);
+            std::array<float, 256> tL{}, tR{};
+            for (size_t i = 0; i < 256; ++i) {
+                const float s = 0.3f * std::sin(float(i) * 0.14f);
+                tL[i] = s;
+                tR[i] = s;
+            }
+            suite::AnalogUnisonEnsemble::Params up;
+            up.enabled = true;
+            up.model = 1;
+            up.voices = 6;
+            up.detuneCents = 16.0f;
+            up.spread = 0.80f;
+            ens.process(tL.data(), tR.data(), 256, up);
+            float diff = 0.0f;
+            for (size_t i = 0; i < 256; ++i)
+                diff = std::max(diff, std::abs(tL[i] - tR[i]));
+            check(uniOn && uniMod && uniV && uniD && uniS && diff > 1e-3f,
+                  "Analog Unison Ensemble APVTS parameters and stereo DSP verified");
+        }
         (void)tmpDb.deleteFile();
     }
 
@@ -1045,7 +1074,7 @@ int main() {
                 const auto ramABefore = bankHashes("ram_a");
                 const auto ramBBefore = bankHashes("ram_b");
                 const bool ramSeededOk = (ramABefore == bankHashes("alan_m_all_stars") &&
-                                          ramBBefore == bankHashes("alan_m_moog_ti"));
+                                          ramBBefore == bankHashes("alan_m_phatty_ti"));
                 const auto* romC0 = rtProc->patchManager().findByUri("rom_c::0");
                 const auto* romD0 = rtProc->patchManager().findByUri("rom_d::0");
                 check(ramSeededOk && romC0 != nullptr && romC0->name == "Overture K" &&
@@ -1062,7 +1091,7 @@ int main() {
                 const auto snapA9 = rtProc->getUiSnapshot();
                 const bool okA127 = loadUri("alan_m_all_stars::127");
                 const auto snapA127 = rtProc->getUiSnapshot();
-                const bool okB0 = loadUri("alan_m_moog_ti::0");
+                const bool okB0 = loadUri("alan_m_phatty_ti::0");
                 const auto snapB0 = rtProc->getUiSnapshot();
                 rtProc->rebuildPatchManagerBanks();
                 const bool ramUnchanged = (ramABefore.size() == 128u && ramBBefore.size() == 128u &&
