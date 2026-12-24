@@ -371,6 +371,8 @@ int main() {
         pRes->setValueNotifyingHost(pRes->convertTo0to1(91.0f));
         pMas->setValueNotifyingHost(0.42f);
         proc->midiCc().setLocked("flt_resonance", true);
+        auto* pUnison = proc->apvts().getParameter("openam_unison_on");
+        pUnison->setValueNotifyingHost(1.0f);
 
         juce::MemoryBlock state;
         proc->getStateInformation(state);
@@ -378,6 +380,7 @@ int main() {
         // Mutate & enable master lock before recall.
         pRes->setValueNotifyingHost(pRes->convertTo0to1(12.0f));
         pMas->setValueNotifyingHost(0.77f);
+        pUnison->setValueNotifyingHost(0.6f);
         proc->midiCc().setLocked("flt_resonance", false);
         auto ext = proc->getExtendedSettings();
         ext.rt.lockMasterSection = true;
@@ -396,6 +399,8 @@ int main() {
         proc->setStateInformation(state.getData(), static_cast<int>(state.getSize()));
         check(juce::roundToInt(pRes->convertFrom0to1(pRes->getValue())) == 91,
               "State recall restores APVTS parameter flt_resonance");
+        check(pUnison->getValue() == 1.0f, "Bool parameter set to a raw 0.6 returns to the saved 1 on recall");
+        pUnison->setValueNotifyingHost(0.0f);
         check(proc->midiCc().isLocked("flt_resonance"),
               "State recall restores Param Lock");
         check(proc->getExtendedSettings().rt.lockMasterSection &&
