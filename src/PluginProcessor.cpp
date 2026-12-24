@@ -2372,6 +2372,10 @@ void OpenVirusAProcessor::setStateInformation(const void* data, int sizeInBytes)
                 auto tree = juce::ValueTree::fromXml(*apvtsXml);
                 if (tree.isValid()) {
                     apvts_.replaceState(tree);
+                    // replaceState skips a bool whose snapped value did not change. Snap its raw value too.
+                    for (auto* p : getParameters())
+                        if (auto* b = dynamic_cast<juce::AudioParameterBool*>(p))
+                            p->setValue(b->get() ? 1.0f : 0.0f);
                     midiCc_.restoreState(tree);
                 }
             }
