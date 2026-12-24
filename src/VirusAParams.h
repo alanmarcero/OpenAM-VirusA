@@ -176,6 +176,9 @@ inline constexpr std::array<DeepParamDef, 55> kDeepParams = {{
     { "analog_boost_int","Analog Boost",        "FX & Voc",   SysExPage::PageB, 97,  0, 127, 0, false  },
 }};
 
+// OS 2.80 names LFO assign destinations 0..90 (RingMod). Higher values show "illegal".
+inline constexpr int kLastAssignDest = 90;
+
 // Additional Control, Common & Vocoder OS 2.80 parameters.
 inline constexpr std::array<DeepParamDef, 14> kControlParams = {{
     { "analog_boost_tune","Analog Boost Tune",  "Control",    SysExPage::PageB, 98,  0, 127, 0, false  },

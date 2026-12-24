@@ -1463,7 +1463,8 @@ void OpenVirusAProcessor::syncApvtsToBoardLocked() {
             continue;
         lastDeepSent_[i].store(v, std::memory_order_relaxed);
         const auto& d = kDeepParams[i];
-        const auto syx = makeParamSysex(d.page, 0x40, d.paramIdx, static_cast<uint8_t>(v));
+        const int boardV = (std::strstr(d.id, "assign_dest") != nullptr) ? std::min(v, kLastAssignDest) : v;
+        const auto syx = makeParamSysex(d.page, 0x40, d.paramIdx, static_cast<uint8_t>(boardV));
         board_.pushMidiMessage(syx.data(), syx.size());
     }
 

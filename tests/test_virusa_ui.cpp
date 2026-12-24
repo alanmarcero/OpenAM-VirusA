@@ -1360,6 +1360,18 @@ int main() {
                       "nrpnEnabled gates 11-byte Virus param SysEx while leaving Page A CCs 6/38/98/99 active");
             }
 
+            // LFO 1 Assign Dest past the OS 2.80 table reaches the board as its last entry, 90 (RingMod).
+            {
+                auto* dest = rtProc->apvts().getParameter("lfo1_assign_dest");
+                const float prevNorm = dest->getValue();
+                dest->setValueNotifyingHost(dest->convertTo0to1(122.0f));
+                runMs(100);
+                check(rtProc->getUiSnapshot().editBuffer[128 + 79] == 90u,
+                      "LFO 1 Assign Dest 122 reaches the board as 90");
+                dest->setValueNotifyingHost(prevNorm);
+                runMs(60);
+            }
+
             // aftertouchCurve shapes incoming 0xD0 channel pressure and 0xA0 poly pressure via OS 2.80 SoftThru (PageC #120=1).
             {
                 rtProc->uiSendSysExParam(SysExPage::PageC, 0x00u, 120u, 1u);
