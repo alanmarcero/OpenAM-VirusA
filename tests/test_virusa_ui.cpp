@@ -1505,6 +1505,43 @@ int main() {
                       "UI Multi PC selects M1/M2 (turbo & slow) and restores PageC #86=0; external PC honors 0 and external #86 cancels restore");
             }
 
+            // Deep drawer mixer strip 2 reaches part 2. M1 Play K keys part 2 from MIDI channel 1, so CC 7 on channel 2 does nothing.
+            {
+                rtProc->uiSelectBankProgram(4, 1);
+                runMs(1100);
+                auto noteLevel = [&] {
+                    juce::MidiBuffer on;
+                    on.addEvent(juce::MidiMessage::noteOn(1, 72, static_cast<juce::uint8>(100)), 0);
+                    runMs(100, &on);
+                    juce::AudioBuffer<float> buf(2, kBlk);
+                    juce::MidiBuffer none;
+                    double sum = 0.0;
+                    for (int i = 0; i < 60; ++i) {
+                        buf.clear();
+                        rtProc->processBlock(buf, none);
+                        for (int ch = 0; ch < 2; ++ch)
+                            for (int s = 0; s < kBlk; ++s)
+                                sum += static_cast<double>(buf.getSample(ch, s)) * buf.getSample(ch, s);
+                    }
+                    juce::MidiBuffer off;
+                    off.addEvent(juce::MidiMessage::noteOff(1, 72), 0);
+                    runMs(1500, &off);
+                    return std::sqrt(sum / (120.0 * kBlk));
+                };
+                const double ref = noteLevel();
+                rtProc->uiSendMidi(juce::MidiMessage::controllerEvent(2, 7, 0));
+                runMs(100);
+                const double afterChannelCc = noteLevel();
+                rtProc->uiSendSysExParam(SysExPage::PageA, 1u, 7u, 0u);
+                runMs(100);
+                const double afterPartSysEx = noteLevel();
+                rtProc->uiSendSysExParam(SysExPage::PageA, 1u, 7u, 127u);
+                runMs(100);
+                std::printf("VA-002 levels: ref %.5f, CC 7 ch 2 %.5f, part 2 SysEx %.5f\n", ref, afterChannelCc, afterPartSysEx);
+                check(ref > 1e-4 && std::abs(afterChannelCc - ref) < 0.25 * ref && afterPartSysEx < 0.5 * ref,
+                      "Part-addressed Page A #7 mutes M1 part 2 while CC 7 on channel 2 leaves it unchanged");
+            }
+
             // VIRUSA-01 & VIRUSA-03: Multi-out Lookahead 64-sample PDC alignment & Master Volume OUT 1-only scoping.
             {
                 auto captureMultiRun = [&](double sr, uint8_t outSel, bool lookaheadOn,
