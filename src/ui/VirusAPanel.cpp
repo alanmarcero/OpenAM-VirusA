@@ -891,6 +891,8 @@ void VirusAPanel::openUnisonModelMenu() {
     menu.addSeparator();
     menu.addItem(10, "ZDF Body Center Anchor", curModel > 0, bodyOn);
     menu.addItem(11, "Per-Card Vintage Drift & Trim", curModel > 0, vintOn);
+    menu.addSeparator();
+    menu.addItem(20, "Lock / CC / Value...");
 
     auto opts = juce::PopupMenu::Options()
                     .withTargetScreenArea(logicalToScreen(unisonModelBtnRect_))
@@ -901,6 +903,12 @@ void VirusAPanel::openUnisonModelMenu() {
     menu.showMenuAsync(opts, [safe](int res) {
         if (safe == nullptr || res == 0)
             return;
+        if (res == 20) {
+            safe->proc_.midiCc().showMenu(
+                std::vector<juce::String>{ "openam_unison_model", "openam_unison_body", "openam_unison_vintage" },
+                *safe, safe->logicalToScreen(safe->unisonModelBtnRect_));
+            return;
+        }
         if (res >= 1 && res <= 3) {
             if (auto* p = dynamic_cast<juce::AudioParameterChoice*>(safe->proc_.apvts().getParameter("openam_unison_model"))) {
                 safe->proc_.uiBeginParamGesture("openam_unison_model");
