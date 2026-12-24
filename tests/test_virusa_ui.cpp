@@ -757,6 +757,13 @@ int main() {
         check(verifyBundledSyx(virusapresets::Alan_M_VirusA_Bank_B_Phatty_TI_syx,
                                virusapresets::Alan_M_VirusA_Bank_B_Phatty_TI_syxSize, 2u),
               "Bundled Alan M: Phatty + TI .syx parses 128/128 valid 267-byte Single dumps (bank=2, A[0]=2)");
+        auto bundledName = [](const char* raw, int slot) {
+            return juce::String(raw + static_cast<size_t>(slot) * 267u + 249u, 10);
+        };
+        check(bundledName(virusapresets::Alan_M_VirusA_Bank_A_AllStars_syx, 11) == "LD Accent " &&
+                  bundledName(virusapresets::Alan_M_VirusA_Bank_B_Phatty_TI_syx, 28) == "BA Mini Rs" &&
+                  bundledName(virusapresets::Alan_M_VirusA_Bank_B_Phatty_TI_syx, 109) == "LD Accent ",
+              "Bundled presets A011 / B028 / B109 are named LD Accent / BA Mini Rs / LD Accent");
 
         const auto tmpDb = juce::File::getSpecialLocation(juce::File::tempDirectory)
                                .getChildFile("openam_virusa_presets_db_" +

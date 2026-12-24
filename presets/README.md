@@ -6,8 +6,8 @@ This directory contains two Virus A OS 2.80 Single preset banks (`256` total slo
 
 | Display Name | File | Slots | Size | Header Bank | SHA-256 | Composition |
 | --- | --- | ---: | ---: | --- | --- | --- |
-| **Alan M: All-Stars** | `Alan_M_VirusA_Bank_A_AllStars.syx` | 128 (`0..127`) | 34,176 B | `1` (RAM A) | `74940559755c71f922572b720ed033809520551c565ec95452b458bb071d8830` | 30 Virus TI (`va_clean`) + 56 SH-01A (non-chord) + 42 JP-08 |
-| **Alan M: Phatty + TI** | `Alan_M_VirusA_Bank_B_Phatty_TI.syx` | 128 (`0..127`) | 34,176 B | `2` (RAM B) | `d42d59f0cce7209f4c6b44d290bf6bae37314012cea1dae9fdd8f7b4c9191ccf` | 100 Phatty Rev1 + 28 Virus TI (`va_clean`) |
+| **Alan M: All-Stars** | `Alan_M_VirusA_Bank_A_AllStars.syx` | 128 (`0..127`) | 34,176 B | `1` (RAM A) | `90128bb5421dabeda4a476c9039d788a84a6044367c450389f0cd6de81f13b70` | 30 Virus TI (`va_clean`) + 56 SH-01A (non-chord) + 42 JP-08 |
+| **Alan M: Phatty + TI** | `Alan_M_VirusA_Bank_B_Phatty_TI.syx` | 128 (`0..127`) | 34,176 B | `2` (RAM B) | `c4d113205b69ed6f92f09c561d369f39863e809ed2f1fd94a742770649b81481` | 100 Phatty Rev1 + 28 Virus TI (`va_clean`) |
 
 - **Format:** 128 concatenated 267-byte Virus A OS 2.80 Single Dump SysEx frames (`F0 00 20 33 01 10 10 <bank> <prog> <256 bytes> <checksum> F7`, `A[0] = 2`, valid 7-bit payload and checksum, `B[112..121]` ASCII names, `B[123]` category bytes).
 - **Bank A / Bank B Overlap:** All 28 Virus TI (`va_clean`) patches in `Alan_M_VirusA_Bank_B_Phatty_TI.syx` intentionally overlap slots `000..029` of `Alan_M_VirusA_Bank_A_AllStars.syx` so Bank B stands on its own as a standalone bank dump (`256` total slots, `228` unique patches).
