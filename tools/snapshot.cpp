@@ -31,18 +31,6 @@ juce::Image renderComponent(juce::Component& comp, float scale) {
     return img;
 }
 
-void writeLcdText(OpenVirusAProcessor::UiSnapshotPod& s, const char* l0, const char* l1) {
-    std::memset(s.lcdRaw0, ' ', 16);
-    std::memset(s.lcdRaw1, ' ', 16);
-    for (int i = 0; i < 16 && l0[i] != '\0'; ++i)
-        s.lcdRaw0[i] = static_cast<uint8_t>(l0[i]);
-    for (int i = 0; i < 16 && l1[i] != '\0'; ++i)
-        s.lcdRaw1[i] = static_cast<uint8_t>(l1[i]);
-    std::snprintf(s.lcdLine0, sizeof(s.lcdLine0), "%-16.16s", l0);
-    std::snprintf(s.lcdLine1, sizeof(s.lcdLine1), "%-16.16s", l1);
-    s.lcdDisplayOn = true;
-}
-
 uint64_t bit(int idx) noexcept {
     if (idx < 0 || idx >= 64)
         return 0;
@@ -139,14 +127,8 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    // 2. Lit state (Cm9 chord spanning white + black keys, deflected wheels, full LED bloom, live LCD)
+    // 2. Lit state: the patch's own LEDs and LCD, plus a Cm9 chord and moved wheels.
     auto litSnap = baseSnap;
-    using namespace virusa::hw::LedBit;
-    litSnap.ledBits = bit(kSingle) | bit(kEdit) | bit(kTranspose0) |
-                      bit(kLfo1KeyFollow) | bit(kLfo1EnvMode) | bit(kLfo1Saw) | bit(kLfo1AmtOsc2) | bit(kLfo1AmtPw12) |
-                      bit(kLfo2KeyTrig) | bit(kLfo2Square) | bit(kLfo2AmtFilt1) | bit(kLfo2AmtPan) |
-                      bit(kSync) | bit(kFiltEnvMod) |
-                      bit(kSaturation) | bit(kFilt1Lp) | bit(kFilt2Bp) | bit(kRoutePar4) | bit(kFilt1Select) | bit(kFilt2Select);
     litSnap.lfo1LedPwm = 1.0f;
     litSnap.lfo2LedPwm = 0.92f;
     litSnap.pitchBend = -0.38f;
@@ -160,7 +142,6 @@ int main(int argc, char** argv) {
     litSnap.peakOut3L = 0.22f;
     litSnap.peakOut3R = 0.25f;
     litSnap.cpuLoadPct = 24.6f;
-    writeLcdText(litSnap, "1 A0  BA Air4Lfe", "Cutoff     +094 ");
     editor->setTopBarSnapshot(litSnap);
     editor->panel().setSnapshotOverride(litSnap, true);
     if (!savePng(renderComponent(*editor, 1.0f), outDir.getChildFile("lit.png"))) {
