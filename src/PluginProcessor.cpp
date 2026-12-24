@@ -857,7 +857,7 @@ void OpenVirusAProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::M
         board_.pushMidiMessage(raw, static_cast<size_t>(len));
     }
 
-    syncApvtsToBoardLocked();
+    syncApvtsToBoardLocked(numSamples);
     advanceButtonDwellLocked(numSamples);
     advanceDemoSequenceLocked(numSamples);
 
@@ -1397,9 +1397,15 @@ void OpenVirusAProcessor::advanceDemoSequenceLocked(int numSamples) {
     demoStage_ = 0;
 }
 
-void OpenVirusAProcessor::syncApvtsToBoardLocked() {
+void OpenVirusAProcessor::syncApvtsToBoardLocked(int numSamples) {
     if (!board_.isBooted())
         return;
+    // OS 2.80 loses values when host changes come faster than a 31,250 baud MIDI line, also with turbo MIDI.
+    // After each batch, wait the line time of its bytes (3,125 bytes/s).
+    paramPaceSamples_ = std::max(0, paramPaceSamples_ - numSamples);
+    if (paramPaceSamples_ > 0)
+        return;
+    const size_t queuedBefore = board_.mcu.pendingRxCount();
     const uint64_t gen0 = apvtsSyncGen_.load(std::memory_order_acquire);
     if ((gen0 & 1ULL) != 0ULL)
         return; // Message thread is mid-sync; retry on next block.
@@ -1496,6 +1502,7 @@ void OpenVirusAProcessor::syncApvtsToBoardLocked() {
         board_.pushMidiMessage(syx.data(), syx.size());
     }
 
+    paramPaceSamples_ = static_cast<int>(static_cast<double>(board_.mcu.pendingRxCount() - queuedBefore) * hostSampleRate_ / 3125.0);
     if (syncChanged)
         lastObservedSyncGen_.store(gen0, std::memory_order_release);
 }
