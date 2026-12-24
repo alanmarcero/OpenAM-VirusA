@@ -88,6 +88,9 @@ public:
     bool keyStateChanged(bool isKeyDown) override;
     void focusLost(FocusChangeType cause) override;
     juce::String getTooltip() override;
+    // The ANALOG model menu and its result handler. The verify-ui check calls them.
+    juce::PopupMenu buildUnisonModelMenu();
+    void applyUnisonModelMenuResult(int res);
 
 private:
     struct KnobLayout {
