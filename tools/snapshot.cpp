@@ -4,9 +4,11 @@
 #include "PluginProcessor.h"
 #include "hw/VirusAHwMap.h"
 
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
 #include <memory>
+#include <utility>
 
 namespace {
 
@@ -29,6 +31,77 @@ juce::Image renderComponent(juce::Component& comp, float scale) {
     g.addTransform(juce::AffineTransform::scale(scale));
     comp.paintEntireComponent(g, false);
     return img;
+}
+
+// Plays a 2 s note with the longest amp release and the Virus chorus and delay at their longest ring, scales it
+// to 0 dBFS and runs it through the Post-FX rack at its maximums. Returns the seconds from note-off until the
+// output stays below -60 dBFS for 5 s, or -1 if it still rings maxAfterSec after note-off.
+double maxFxRing(double maxAfterSec) {
+    constexpr double kSr = 48000.0;
+    constexpr int kBlock = 256;
+    OpenVirusAProcessor proc;
+    proc.prepareToPlay(kSr, kBlock);
+    juce::AudioBuffer<float> buf(2, kBlock);
+    juce::MidiBuffer midi;
+    auto render = [&](int blocks) {
+        for (int b = 0; b < blocks; ++b) {
+            buf.clear();
+            proc.processBlock(buf, midi);
+            midi.clear();
+        }
+    };
+    const int halfSecond = static_cast<int>(0.5 * kSr) / kBlock;
+    render(halfSecond);
+    const std::pair<const char*, int> settings[] = {
+        { "amp_attack", 0 }, { "amp_sustain", 127 }, { "amp_sus_time", 64 }, { "amp_release", 127 },
+        { "chorus_mix", 127 }, { "chorus_feedback", 0 },
+        { "delay_mix", 127 }, { "delay_time", 127 }, { "delay_feedback", 127 }, { "delay_color", 64 }, { "delay_clock", 0 },
+    };
+    for (const auto& [id, value] : settings)
+        if (auto* p = proc.apvts().getParameter(id))
+            p->setValueNotifyingHost(p->convertTo0to1(static_cast<float>(value)));
+    render(halfSecond);
+
+    suite::PostFxRack fx;
+    fx.prepare(kSr);
+    suite::PostFxRack::Params fxp;
+    fxp.enabled = true;
+    fxp.delayOn = true;
+    fxp.delayDiv = 5; // A half note at 30 BPM clamps to the 1.9 s maximum.
+    fxp.delayFeedback = 0.88f;
+    fxp.delayDamp = 0.0f;
+    fxp.delayMix = 1.0f;
+    fxp.reverbOn = true;
+    fxp.reverbSize = 0.95f;
+    fxp.reverbDamp = 0.0f;
+    fxp.reverbMix = 1.0f;
+
+    // The peak from 1 s to 1.5 s into the note sets the 0 dBFS gain. The rack gets the output from then on.
+    midi.addEvent(juce::MidiMessage::noteOn(1, 60, static_cast<juce::uint8>(127)), 0);
+    render(halfSecond * 2);
+    float peak = 0.0f;
+    for (int b = 0; b < halfSecond; ++b) {
+        render(1);
+        peak = std::max({ peak, buf.getMagnitude(0, 0, kBlock), buf.getMagnitude(1, 0, kBlock) });
+    }
+    if (peak <= 0.0f)
+        return -1.0;
+    const float gain = 1.0f / peak;
+    const int quietBlocks = static_cast<int>(5.0 * kSr) / kBlock;
+    const int maxBlocks = static_cast<int>(maxAfterSec * kSr) / kBlock;
+    int lastLoud = -1;
+    for (int b = -halfSecond; b < maxBlocks; ++b) {
+        if (b == 0)
+            midi.addEvent(juce::MidiMessage::noteOff(1, 60), 0);
+        render(1);
+        buf.applyGain(gain);
+        fx.process(buf.getWritePointer(0), buf.getWritePointer(1), kBlock, fxp, 30.0);
+        if (b >= 0 && std::max(buf.getMagnitude(0, 0, kBlock), buf.getMagnitude(1, 0, kBlock)) >= 1.0e-3f)
+            lastLoud = b;
+        if (b >= 0 && b - lastLoud >= quietBlocks)
+            return (lastLoud + 1) * kBlock / kSr;
+    }
+    return -1.0;
 }
 
 uint64_t bit(int idx) noexcept {
@@ -109,6 +182,15 @@ int main(int argc, char** argv) {
             editor->panel().applyUnisonModelMenuResult(lockItem);
         if (lockItem == 0 || !juce::PopupMenu::dismissAllActiveMenus()) {
             std::fprintf(stderr, "[FAIL] ANALOG menu has no Lock / CC / Value item that opens the parameter menu\n");
+            return 1;
+        }
+
+        // A 0 dBFS note with the longest release through the maximum effects ends within the reported tail.
+        const double tail = proc->getTailLengthSeconds();
+        const double ring = maxFxRing(tail + 5.0);
+        std::printf("Tail: output falls below -60 dBFS %.1f s after note-off; tail %.0f s\n", ring, tail);
+        if (ring < 0.0 || ring >= tail) {
+            std::fprintf(stderr, "[FAIL] The longest release through the maximum effects must end within the tail\n");
             return 1;
         }
 
