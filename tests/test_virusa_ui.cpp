@@ -162,6 +162,15 @@ int main() {
               "Cmd+Z returns false when undo stack is empty");
     }
 
+    // The </> buttons step once per click.
+    {
+        auto* prevBtn = findButtonByText(*editor, "<");
+        auto* nextBtn = findButtonByText(*editor, ">");
+        check(prevBtn != nullptr && nextBtn != nullptr &&
+              !prevBtn->getTooltip().containsIgnoreCase("repeat") && !nextBtn->getTooltip().containsIgnoreCase("repeat"),
+              "The </> tooltips do not promise hold to repeat");
+    }
+
     // 2. QWERTY map: 25 unique keys covering C3..C5 (MIDI 48..72), ',' excluded, no duplicate MIDI 60.
     {
         std::set<int> codes, notes;

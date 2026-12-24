@@ -264,8 +264,8 @@ void OpenVirusAEditor::configureTopBar() {
         addAndMakeVisible(bankBtns_[i]);
     }
 
-    styleBarButton(prevBtn_, "<", "Previous patch (hold to repeat)");
-    styleBarButton(nextBtn_, ">", "Next patch (hold to repeat)");
+    styleBarButton(prevBtn_, "<", "Previous patch");
+    styleBarButton(nextBtn_, ">", "Next patch");
     prevBtn_.setTitle("Previous Patch");
     nextBtn_.setTitle("Next Patch");
     prevBtn_.onClick = [this]() { stepProgram(-1); };
