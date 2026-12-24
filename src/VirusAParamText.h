@@ -57,6 +57,9 @@ inline juce::String formatParamValue(const DeepParamDef& d, int val) {
     // The OS 2.80 LCD shows Sin, Tri, then 3..64.
     if (std::strstr(d.id, "wave_sel") != nullptr)
         return val == 0 ? "Sin" : (val == 1 ? "Tri" : juce::String(val + 1));
+    // At 0, OS 2.80 turns the phase reset and the boost off.
+    if (val == 0 && (std::strcmp(d.id, "osc_init_phase") == 0 || std::strcmp(d.id, "analog_boost_int") == 0))
+        return "Off";
     // The OS 2.80 note table runs C-2..G8, so middle C (60) is C3.
     if (std::strcmp(d.id, "flt_kt_base") == 0)
         return juce::MidiMessage::getMidiNoteName(val, true, true, 3);

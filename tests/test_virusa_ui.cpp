@@ -536,6 +536,16 @@ int main() {
               proc->apvts().getParameter("osc1_wave_sel")->getText(1.0f, 32) == "64",
               "Wave Select shows the OS 2.80 LCD text: Sin, Tri, 3..64");
         {
+            const auto* phase = findDeepParam("osc_init_phase");
+            const auto* boost = findDeepParam("analog_boost_int");
+            check(phase != nullptr && boost != nullptr &&
+                  VirusADeepDrawer::formatParamValue(*phase, 0) == "Off" &&
+                  VirusADeepDrawer::formatParamValue(*phase, 1) == "1" &&
+                  VirusADeepDrawer::formatParamValue(*boost, 0) == "Off" &&
+                  VirusADeepDrawer::formatParamValue(*boost, 127) == "127",
+                  "Osc Init Phase and Analog Boost show Off at 0, as the OS 2.80 LCD does");
+        }
+        {
             const auto* d = findDeepParam("vocoder_mode");
             check(d != nullptr &&
                   VirusADeepDrawer::formatParamValue(*d, 1) == "Osc" &&
