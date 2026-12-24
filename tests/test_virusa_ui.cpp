@@ -519,6 +519,13 @@ int main() {
         const auto* w2 = findDeepParam("osc2_wave_sel");
         check(w1 != nullptr && w1->maxVal == 63 && w2 != nullptr && w2->maxVal == 63,
               "osc1_wave_sel and osc2_wave_sel maxVal is 63");
+        check(w1 != nullptr && w2 != nullptr &&
+              VirusADeepDrawer::formatParamValue(*w1, 0) == "Sin" &&
+              VirusADeepDrawer::formatParamValue(*w1, 1) == "Tri" &&
+              VirusADeepDrawer::formatParamValue(*w1, 2) == "3" &&
+              VirusADeepDrawer::formatParamValue(*w2, 63) == "64" &&
+              proc->apvts().getParameter("osc1_wave_sel")->getText(1.0f, 32) == "64",
+              "Wave Select shows the OS 2.80 LCD text: Sin, Tri, 3..64");
         {
             const auto* d = findDeepParam("vocoder_mode");
             check(d != nullptr &&
