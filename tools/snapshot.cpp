@@ -99,6 +99,19 @@ int main(int argc, char** argv) {
     }
 
     if (verifyOnly) {
+        // The ANALOG menu has a Lock / CC / Value item, and the item opens the parameter menu.
+        auto analogMenu = editor->panel().buildUnisonModelMenu();
+        int lockItem = 0;
+        for (juce::PopupMenu::MenuItemIterator it(analogMenu); it.next();)
+            if (it.getItem().text == "Lock / CC / Value...")
+                lockItem = it.getItem().itemID;
+        if (lockItem != 0)
+            editor->panel().applyUnisonModelMenuResult(lockItem);
+        if (lockItem == 0 || !juce::PopupMenu::dismissAllActiveMenus()) {
+            std::fprintf(stderr, "[FAIL] ANALOG menu has no Lock / CC / Value item that opens the parameter menu\n");
+            return 1;
+        }
+
         std::printf("[PASS] OpenAMVirusAShot UI invariants verified (32 knobs, 27 switches, 52 LEDs, 0 overlaps)\n");
         return 0;
     }

@@ -874,7 +874,7 @@ const char* VirusAPanel::unisonKnobParamId(int idx) noexcept {
     return (idx >= 0 && idx < 3) ? kIds[idx] : "";
 }
 
-void VirusAPanel::openUnisonModelMenu() {
+juce::PopupMenu VirusAPanel::buildUnisonModelMenu() {
     auto* modelParam = dynamic_cast<juce::AudioParameterChoice*>(proc_.apvts().getParameter("openam_unison_model"));
     auto* bodyParam = proc_.apvts().getParameter("openam_unison_body");
     auto* vintParam = proc_.apvts().getParameter("openam_unison_vintage");
@@ -893,44 +893,50 @@ void VirusAPanel::openUnisonModelMenu() {
     menu.addItem(11, "Per-Card Vintage Drift & Trim", curModel > 0, vintOn);
     menu.addSeparator();
     menu.addItem(20, "Lock / CC / Value...");
+    return menu;
+}
 
+void VirusAPanel::applyUnisonModelMenuResult(int res) {
+    if (res == 20) {
+        proc_.midiCc().showMenu(
+            std::vector<juce::String>{ "openam_unison_model", "openam_unison_body", "openam_unison_vintage" },
+            *this, logicalToScreen(unisonModelBtnRect_));
+        return;
+    }
+    if (res >= 1 && res <= 3) {
+        if (auto* p = dynamic_cast<juce::AudioParameterChoice*>(proc_.apvts().getParameter("openam_unison_model"))) {
+            proc_.uiBeginParamGesture("openam_unison_model");
+            p->setValueNotifyingHost(p->convertTo0to1(static_cast<float>(res - 1)));
+            proc_.uiEndParamGesture("openam_unison_model");
+        }
+    }
+    if (res == 10) {
+        if (auto* p = proc_.apvts().getParameter("openam_unison_body")) {
+            proc_.uiBeginParamGesture("openam_unison_body");
+            p->setValueNotifyingHost(p->getValue() > 0.5f ? 0.0f : 1.0f);
+            proc_.uiEndParamGesture("openam_unison_body");
+        }
+    }
+    if (res == 11) {
+        if (auto* p = proc_.apvts().getParameter("openam_unison_vintage")) {
+            proc_.uiBeginParamGesture("openam_unison_vintage");
+            p->setValueNotifyingHost(p->getValue() > 0.5f ? 0.0f : 1.0f);
+            proc_.uiEndParamGesture("openam_unison_vintage");
+        }
+    }
+    repaintLogicalRect(unisonZoneRect_.expanded(6.0f));
+}
+
+void VirusAPanel::openUnisonModelMenu() {
     auto opts = juce::PopupMenu::Options()
                     .withTargetScreenArea(logicalToScreen(unisonModelBtnRect_))
                     .withDeletionCheck(*this)
                     .withPreferredPopupDirection(juce::PopupMenu::Options::PopupDirection::upwards);
 
     auto safe = juce::Component::SafePointer<VirusAPanel>(this);
-    menu.showMenuAsync(opts, [safe](int res) {
-        if (safe == nullptr || res == 0)
-            return;
-        if (res == 20) {
-            safe->proc_.midiCc().showMenu(
-                std::vector<juce::String>{ "openam_unison_model", "openam_unison_body", "openam_unison_vintage" },
-                *safe, safe->logicalToScreen(safe->unisonModelBtnRect_));
-            return;
-        }
-        if (res >= 1 && res <= 3) {
-            if (auto* p = dynamic_cast<juce::AudioParameterChoice*>(safe->proc_.apvts().getParameter("openam_unison_model"))) {
-                safe->proc_.uiBeginParamGesture("openam_unison_model");
-                p->setValueNotifyingHost(p->convertTo0to1(static_cast<float>(res - 1)));
-                safe->proc_.uiEndParamGesture("openam_unison_model");
-            }
-        }
-        if (res == 10) {
-            if (auto* p = safe->proc_.apvts().getParameter("openam_unison_body")) {
-                safe->proc_.uiBeginParamGesture("openam_unison_body");
-                p->setValueNotifyingHost(p->getValue() > 0.5f ? 0.0f : 1.0f);
-                safe->proc_.uiEndParamGesture("openam_unison_body");
-            }
-        }
-        if (res == 11) {
-            if (auto* p = safe->proc_.apvts().getParameter("openam_unison_vintage")) {
-                safe->proc_.uiBeginParamGesture("openam_unison_vintage");
-                p->setValueNotifyingHost(p->getValue() > 0.5f ? 0.0f : 1.0f);
-                safe->proc_.uiEndParamGesture("openam_unison_vintage");
-            }
-        }
-        safe->repaintLogicalRect(safe->unisonZoneRect_.expanded(6.0f));
+    buildUnisonModelMenu().showMenuAsync(opts, [safe](int res) {
+        if (safe != nullptr && res != 0)
+            safe->applyUnisonModelMenuResult(res);
     });
 }
 
