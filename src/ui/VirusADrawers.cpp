@@ -396,7 +396,9 @@ void VirusADeepDrawer::mouseDrag(const juce::MouseEvent& e) {
         if (slot == v)
             return;
         slot = v;
-        proc_.uiSendMidi(juce::MidiMessage::controllerEvent(cell.multiPart + 1, cell.isPan ? 10 : 7, v));
+        // Address the part, not a MIDI channel. Parts in a multi can share a channel.
+        proc_.uiSendSysExParam(params::SysExPage::PageA, static_cast<uint8_t>(cell.multiPart),
+                               cell.isPan ? 10 : 7, static_cast<uint8_t>(v));
         repaint();
         return;
     }
@@ -426,7 +428,8 @@ void VirusADeepDrawer::mouseDoubleClick(const juce::MouseEvent& e) {
         const int defV = cell.isPan ? 64 : 100;
         if (cell.isPan) multiPan_[static_cast<size_t>(cell.multiPart)] = defV;
         if (!cell.isPan) multiVol_[static_cast<size_t>(cell.multiPart)] = defV;
-        proc_.uiSendMidi(juce::MidiMessage::controllerEvent(cell.multiPart + 1, cell.isPan ? 10 : 7, defV));
+        proc_.uiSendSysExParam(params::SysExPage::PageA, static_cast<uint8_t>(cell.multiPart),
+                               cell.isPan ? 10 : 7, static_cast<uint8_t>(defV));
         repaint();
         return;
     }
