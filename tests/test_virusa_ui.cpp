@@ -1787,6 +1787,61 @@ int main() {
         check(recoveryFile == standaloneOptions.getDefaultFile(), "Crash recovery checks the Standalone app settings file");
     }
 
+    // Patch Volume changes every 16 samples: the board keeps the host value, and the next note plays as in a run
+    // without them.
+    {
+        auto playAfter = [](bool automate, int& boardValue, int& hostValue) {
+            auto floodProc = std::make_unique<OpenVirusAProcessor>();
+            floodProc->prepareToPlay(48000.0, 512);
+            auto run = [&](int numSamples, int blk, const juce::MidiBuffer& events, auto&& perBlock) {
+                juce::AudioBuffer<float> buf(2, blk);
+                double sum = 0.0;
+                for (int pos = 0; pos < numSamples; pos += blk) {
+                    perBlock();
+                    buf.clear();
+                    juce::MidiBuffer midi;
+                    midi.addEvents(events, pos, blk, -pos);
+                    floodProc->processBlock(buf, midi);
+                    for (int c = 0; c < 2; ++c)
+                        for (int i = 0; i < blk; ++i)
+                            sum += static_cast<double>(buf.getSample(c, i)) * buf.getSample(c, i);
+                }
+                return 10.0 * std::log10(sum / (2.0 * numSamples) + 1e-30);
+            };
+            auto none = [] {};
+            juce::MidiBuffer note;
+            note.addEvent(juce::MidiMessage::noteOn(1, 48, static_cast<juce::uint8>(100)), 0);
+            note.addEvent(juce::MidiMessage::noteOff(1, 48), 23040);
+            floodProc->setCurrentProgram(0);
+            run(120320, 512, {}, none);
+            if (!floodProc->getUiSnapshot().booted)
+                return std::numeric_limits<double>::quiet_NaN();
+            auto* vol = floodProc->apvts().getParameter("patch_volume");
+            const float start = vol->getValue();
+            hostValue = juce::roundToInt(vol->convertFrom0to1(start));
+            run(24000, 16, note, none);
+            juce::Random rng(99);
+            run(24000, 16, note, [&] {
+                if (automate)
+                    vol->setValueNotifyingHost(rng.nextFloat());
+            });
+            vol->setValueNotifyingHost(start);
+            run(96256, 512, {}, none);
+            const double after = run(24000, 16, note, none);
+            boardValue = floodProc->getUiSnapshot().editBuffer[91];
+            return after;
+        };
+        int boardValue = 0, hostValue = 0;
+        const double control = playAfter(false, boardValue, hostValue);
+        const double automated = playAfter(true, boardValue, hostValue);
+        if (std::isfinite(control)) {
+            std::printf("VA-c1 next note %.2f dB after the changes, %.2f dB without them; Patch Volume %d on the board, %d in the host\n",
+                        automated, control, boardValue, hostValue);
+            check(std::abs(automated - control) < 1.0 && boardValue == hostValue,
+                  "After Patch Volume changes every 16 samples, the board keeps the host value and the next note keeps its level");
+        }
+    }
+
     std::printf("[SUMMARY] test_virusa_ui: %d passed, %d failed\n", gPass, gFail);
     return (gFail == 0) ? 0 : 1;
 }

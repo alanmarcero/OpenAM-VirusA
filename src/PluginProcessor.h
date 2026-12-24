@@ -286,7 +286,7 @@ private:
     void advanceEditSettleLocked(int numSamples);
     void advanceButtonDwellLocked(int numSamples);
     void advanceDemoSequenceLocked(int numSamples);
-    void syncApvtsToBoardLocked();
+    void syncApvtsToBoardLocked(int numSamples);
     void applyBoardBuffersToApvtsLocked(const std::array<uint8_t, 256>& edit,
                                         const std::array<uint8_t, 128>& glob,
                                         uint8_t part0OutSel,
@@ -347,6 +347,7 @@ private:
     uint64_t lastAppliedEditSeq_ = 0;
     bool editSettleActive_ = false;
     int editSettleSamples_ = 0;
+    int paramPaceSamples_ = 0;
 
     mutable std::mutex uiToastMutex_; // Non-audio threads only (never acquired on audio thread).
     suite::TripleBuffer<PendingToastPod> pendingToastBuf_;
