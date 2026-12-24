@@ -810,7 +810,7 @@ int main() {
                               banks[1].kind == suite::BankKind::Factory && banks[1].readOnly &&
                               banks[1].patches.size() == 128u &&
                               banks[1].patches[0].sourceFile == juce::File() && banks[1].patches[0].readOnly &&
-                              banks[1].patches[0].name == "BA AlwsMog" && banks[1].patches[0].nativeCategory == "Bass";
+                              banks[1].patches[0].name == "BA AlwMini" && banks[1].patches[0].nativeCategory == "Bass";
         const bool orderOk = !proc->getUiSnapshot().booted ||
                              (banks.size() >= 7 && banks[2].id == "ram_a" && banks[3].id == "ram_b" &&
                               banks[4].id == "rom_c" && banks[5].id == "rom_d" && banks[6].id == "multi");
@@ -1245,7 +1245,7 @@ int main() {
                           okA127 && snapA127.editBuffer[188] == 127u &&
                           std::memcmp(snapA127.editBuffer + 240, "PL JP08 64", 10) == 0 &&
                           okB0 && snapB0.editBuffer[188] == 64u &&
-                          std::memcmp(snapB0.editBuffer + 240, "BA AlwsMog", 10) == 0 &&
+                          std::memcmp(snapB0.editBuffer + 240, "BA AlwMini", 10) == 0 &&
                           ramUnchanged,
                       "loadPatchRecord loads bundled Single dumps into edit buffer preserving A[29]/B[60] and RAM A/B");
 
