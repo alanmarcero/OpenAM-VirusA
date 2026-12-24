@@ -102,7 +102,8 @@ public:
     bool acceptsMidi() const override { return true; }
     bool producesMidi() const override { return true; }
     bool isMidiEffect() const override { return false; }
-    double getTailLengthSeconds() const override { return 4.0; }
+    // Release 127, chorus, delay and Post-FX at maximum fall below -60 dBFS 868.2 s after note-off, plus 10%.
+    double getTailLengthSeconds() const override { return 956.0; }
 
     int getNumPrograms() override { return 128; }
     int getCurrentProgram() override;
