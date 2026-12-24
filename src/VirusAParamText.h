@@ -52,7 +52,8 @@ inline juce::String formatParamValue(const DeepParamDef& d, int val) {
         return juce::String(val + 63) + " BPM";
     if (std::strcmp(d.id, "arp_swing") == 0)
         return juce::String(50.0 + val * 25.0 / 127.0, 1) + "%";
-    if (std::strcmp(d.id, "arp_octaves") == 0)
+    // OS 2.80 counts octaves and arp patterns from 1.
+    if (std::strcmp(d.id, "arp_octaves") == 0 || std::strcmp(d.id, "arp_pattern") == 0)
         return juce::String(val + 1);
     // The OS 2.80 LCD shows Sin, Tri, then 3..64.
     if (std::strstr(d.id, "wave_sel") != nullptr)
