@@ -466,6 +466,8 @@ int main() {
                       hostText("osc_balance", 66) == "+2" && hostText("arp_octaves", 3) == "4" &&
                       hostText("saturation_curve", 1) == "Light",
                   "Host text shows the OS 2.80 LCD values");
+            check(hostText("arp_pattern", 0) == "1" && hostText("arp_pattern", 31) == "32",
+                  "Arp Pattern counts from 1, as the OS 2.80 LCD does");
             // Every shown host value must parse back to the same text.
             int roundTrips = 0, rawMisses = 0, misses = 0;
             for (auto* base : proc->getParameters()) {
