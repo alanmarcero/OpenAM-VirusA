@@ -3,6 +3,7 @@
 #pragma once
 
 #include "PluginProcessor.h"
+#include "VirusAParamText.h"
 #include "ui/VirusALook.h"
 
 #include <array>
@@ -20,7 +21,7 @@ public:
     void setActiveTab(int tabIdx);
     int activeTab() const noexcept { return activeTab_; }
     void refreshValues() { repaint(); }
-    static juce::String formatParamValue(const params::DeepParamDef& d, int val);
+    static juce::String formatParamValue(const params::DeepParamDef& d, int val) { return params::formatParamValue(d, val); }
 
     void paint(juce::Graphics& g) override;
     void resized() override;

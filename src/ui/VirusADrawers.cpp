@@ -20,14 +20,6 @@ constexpr std::array<const char*, 6> kSectionKeys = {{
     "Osc & Mix", "Filters+", "LFO & Mod", "Arp & Clk", "FX & Voc", "Control"
 }};
 
-template <size_t N>
-bool lookupName(const char* const (&names)[N], int val, juce::String& out) {
-    if (val < 0 || static_cast<size_t>(val) >= N)
-        return false;
-    out = names[static_cast<size_t>(val)];
-    return true;
-}
-
 void drawMeterBar(juce::Graphics& g, juce::Rectangle<float> r, float level01, juce::Colour hiCol) {
     const float v = std::clamp(level01, 0.0f, 1.0f);
     g.setColour(juce::Colour(0xff0b0c0f));
@@ -140,91 +132,6 @@ void VirusADeepDrawer::rebuildCells() {
             list[i], -1, false
         });
     }
-}
-
-juce::String VirusADeepDrawer::formatParamValue(const params::DeepParamDef& d, int val) {
-    juce::String name;
-    if (std::strcmp(d.id, "saturation_curve") == 0 && lookupName(params::kSaturationNames, val, name))
-        return name;
-    if (std::strcmp(d.id, "arp_mode") == 0 && lookupName(params::kArpModeNames, val, name))
-        return name;
-    if (std::strcmp(d.id, "key_mode") == 0 && lookupName(params::kKeyModeNames, val, name))
-        return name;
-    if (std::strcmp(d.id, "vocoder_mode") == 0 && lookupName(params::kVocoderModeNames, val, name))
-        return name;
-    if (std::strstr(d.id, "assign_dest") != nullptr && val == 0)
-        return "Off";
-    if (std::strcmp(d.id, "global_led_mode") == 0) {
-        static constexpr const char* kLed[10] = {
-            "Lfo", "ExtIn", "Auto", "Output1", "Output2", "Output3", "Aux1", "Aux2", "Steal", "---"
-        };
-        if (lookupName(kLed, val, name))
-            return name;
-    }
-    if (std::strcmp(d.id, "input_mode") == 0) {
-        static constexpr const char* kInput[4] = { "Off", "Dynamic", "Static", "ToEffects" };
-        if (lookupName(kInput, val, name))
-            return name;
-    }
-    if (std::strcmp(d.id, "ctrl_smooth") == 0) {
-        static constexpr const char* kSmooth[4] = { "Off", "On", "Auto", "Note" };
-        if (lookupName(kSmooth, val, name))
-            return name;
-    }
-    if (std::strcmp(d.id, "part_output_sel") == 0) {
-        static constexpr const char* kOut[15] = {
-            "Out1 L", "Out1 L+R", "Out1 R", "Out2 L", "Out2 L+R", "Out2 R",
-            "Out3 L", "Out3 L+R", "Out3 R", "Aux1 L", "Aux1 L+R", "Aux1 R",
-            "Aux2 L", "Aux2 L+R", "Aux2 R"
-        };
-        if (lookupName(kOut, val, name))
-            return name;
-    }
-    if (std::strcmp(d.id, "sub_shape") == 0) {
-        static constexpr const char* kSub[2] = { "Square", "Triangle" };
-        if (lookupName(kSub, val, name))
-            return name;
-    }
-    if (std::strcmp(d.id, "flt1_env_pol") == 0 || std::strcmp(d.id, "flt2_env_pol") == 0) {
-        static constexpr const char* kPol[2] = { "Neg", "Pos" };
-        if (lookupName(kPol, val, name))
-            return name;
-    }
-    if (std::strcmp(d.id, "bender_scale") == 0) {
-        static constexpr const char* kScale[2] = { "Lin", "Exp" };
-        if (lookupName(kScale, val, name))
-            return name;
-    }
-    if (std::strcmp(d.id, "lfo1_mode") == 0 || std::strcmp(d.id, "lfo2_mode") == 0 ||
-        std::strcmp(d.id, "lfo3_mode") == 0) {
-        static constexpr const char* kMode[2] = { "Poly", "Mono" };
-        if (lookupName(kMode, val, name))
-            return name;
-    }
-    if (std::strcmp(d.id, "lfo3_shape") == 0) {
-        static constexpr const char* kShp[6] = { "Sine", "Tri", "Saw", "Square", "S&H", "S&G" };
-        if (lookupName(kShp, val, name))
-            return name;
-    }
-    if (std::strcmp(d.id, "lfo3_dest") == 0) {
-        static constexpr const char* kDst[7] = { "Osc1", "Osc1+2", "Osc2", "Pw1", "Pw1+2", "Pw2", "SyncPhase" };
-        if (lookupName(kDst, val, name))
-            return name;
-    }
-    if (std::strstr(d.id, "_clock") != nullptr) {
-        static constexpr const char* kClk[20] = {
-            "Off", "1/64", "1/32", "1/16", "1/8", "1/4", "1/2", "3/64",
-            "3/32", "3/16", "3/8", "1/24", "1/12", "1/6", "1/3", "2/3", "3/4",
-            "1/1", "2/1", "4/1"
-        };
-        if (lookupName(kClk, val, name))
-            return name;
-    }
-    if (d.bipolar)
-        return juce::String((val - 64 >= 0 ? "+" : "")) + juce::String(val - 64);
-    if (d.maxVal == 1)
-        return (val != 0) ? "ON" : "OFF";
-    return juce::String(val);
 }
 
 void VirusADeepDrawer::paint(juce::Graphics& g) {
