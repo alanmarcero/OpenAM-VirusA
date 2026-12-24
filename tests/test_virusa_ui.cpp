@@ -930,6 +930,25 @@ int main() {
         dlg.setSize(848, 318);
 
         auto* tabs = findDescendant<juce::TabbedComponent>(dlg, [](const juce::TabbedComponent&) { return true; });
+        {
+            // Every file type the Guide tab names is one the editor accepts on drop.
+            auto* guidePage = (tabs != nullptr) ? tabs->getTabContentComponent(tabs->getTabNames().indexOf("Guide")) : nullptr;
+            auto* guideText = (guidePage != nullptr)
+                                  ? findDescendant<juce::TextEditor>(*guidePage, [](const juce::TextEditor&) { return true; })
+                                  : nullptr;
+            OpenVirusAEditor dropEd(*proc);
+            juce::StringArray words;
+            words.addTokens(guideText != nullptr ? guideText->getText() : juce::String(), " ,\n", "");
+            int listed = 0;
+            bool allAccepted = true;
+            for (const auto& w : words) {
+                if (!w.startsWithChar('.') || w.length() < 2)
+                    continue;
+                ++listed;
+                allAccepted = allAccepted && dropEd.isInterestedInFileDrag(juce::StringArray("patch" + w));
+            }
+            check(listed >= 3 && allAccepted, "Guide tab lists only file types the editor accepts on drop");
+        }
         auto* vp = (tabs != nullptr) ? dynamic_cast<juce::Viewport*>(tabs->getTabContentComponent(0)) : nullptr;
         auto* viewed = (vp != nullptr) ? vp->getViewedComponent() : nullptr;
         int maxChildBottom = 0;
