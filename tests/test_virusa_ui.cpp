@@ -438,15 +438,43 @@ int main() {
         {
             const auto* d = findDeepParam("arp_swing");
             check(d != nullptr && !d->bipolar && d->defaultVal == 0 &&
-                  VirusADeepDrawer::formatParamValue(*d, 0) == "0" &&
-                  VirusADeepDrawer::formatParamValue(*d, 64) == "64",
-                  "arp_swing is unipolar (default 0)");
+                  VirusADeepDrawer::formatParamValue(*d, 0) == "50.0%" &&
+                  VirusADeepDrawer::formatParamValue(*d, 64) == "62.6%",
+                  "arp_swing is unipolar (default 0) and shows 50-75%");
         }
         {
             const auto* d = findDeepParam("flt_kt_base");
             check(d != nullptr && !d->bipolar && d->defaultVal == 36 &&
-                  VirusADeepDrawer::formatParamValue(*d, 36) == "36",
-                  "flt_kt_base is unipolar (default 36)");
+                  VirusADeepDrawer::formatParamValue(*d, 36) == "C1",
+                  "flt_kt_base is unipolar (default 36, C1)");
+        }
+        {
+            auto hostText = [&](const char* id, int v) {
+                auto* p = proc->apvts().getParameter(id);
+                return p != nullptr ? p->getText(p->convertTo0to1(static_cast<float>(v)), 64) : juce::String();
+            };
+            check(hostText("clock_tempo", 57) == "120 BPM" && hostText("lfo1_assign_dest", 24) == "Cutoff" &&
+                      hostText("osc_balance", 66) == "+2" && hostText("arp_octaves", 3) == "4" &&
+                      hostText("saturation_curve", 1) == "Light",
+                  "Host text shows the OS 2.80 LCD values");
+            // Every shown host value must parse back to the same text.
+            int roundTrips = 0, rawMisses = 0, misses = 0;
+            for (auto* base : proc->getParameters()) {
+                auto* p = dynamic_cast<juce::AudioParameterInt*>(base);
+                if (p == nullptr)
+                    continue;
+                const auto range = p->getRange();
+                for (int v = range.getStart(); v <= range.getEnd(); ++v) {
+                    const auto text = base->getText(p->convertTo0to1(static_cast<float>(v)), 64);
+                    const int raw = std::clamp(text.getIntValue(), range.getStart(), range.getEnd());
+                    ++roundTrips;
+                    rawMisses += (base->getText(p->convertTo0to1(static_cast<float>(raw)), 64) != text) ? 1 : 0;
+                    misses += (base->getText(base->getValueForText(text), 64) != text) ? 1 : 0;
+                }
+            }
+            std::printf("VA-003 round trip: %d values, %d wrong with a raw number parse, %d wrong now\n",
+                        roundTrips, rawMisses, misses);
+            check(roundTrips > 0 && misses == 0, "Every shown host value parses back to the same text");
         }
         {
             const auto* d = findDeepParam("vel_volume");

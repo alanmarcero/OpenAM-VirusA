@@ -2,6 +2,7 @@
  * Copyright (C) 2026 Alan Marcero (OpenAM-VirusA) */
 #include "PluginProcessor.h"
 #include "PluginEditor.h"
+#include "VirusAParamText.h"
 
 #if defined(OPENAM_VIRUSA_BUNDLED_ROM) && OPENAM_VIRUSA_BUNDLED_ROM
  #include "VirusARoms.h"
@@ -387,6 +388,19 @@ juce::AudioProcessorValueTreeState::ParameterLayout OpenVirusAProcessor::createP
         layout.add(std::move(grp));
     };
 
+    // Host text is the value that the OS 2.80 LCD shows. Typed text that matches a shown value gets that value.
+    const auto lcdText = [](const DeepParamDef d) {
+        return juce::AudioParameterIntAttributes()
+            .withStringFromValueFunction([d](int v, int) { return formatParamValue(d, v); })
+            .withValueFromStringFunction([d](const juce::String& text) {
+                const auto typed = text.trim();
+                for (int v = d.minVal; v <= d.maxVal; ++v)
+                    if (formatParamValue(d, v).equalsIgnoreCase(typed))
+                        return v;
+                return typed.getIntValue();
+            });
+    };
+
     const char* knobGroups[] = { "Master", "LFO 1", "LFO 2", "OSC 1", "OSC 2", "Mixer", "Edit", "Filters", "Amplifier" };
     for (const char* gName : knobGroups) {
         std::vector<std::unique_ptr<juce::RangedAudioParameter>> items;
@@ -401,7 +415,8 @@ juce::AudioProcessorValueTreeState::ParameterLayout OpenVirusAProcessor::createP
                 continue;
             }
             items.push_back(std::make_unique<juce::AudioParameterInt>(
-                juce::ParameterID{ k.id, 1 }, k.name, 0, 127, static_cast<int>(k.defaultVal)));
+                juce::ParameterID{ k.id, 1 }, k.name, 0, 127, static_cast<int>(k.defaultVal),
+                lcdText({ k.id, k.name, k.group, k.page, k.paramIdx, 0, 127, k.defaultVal, k.bipolar })));
         }
         if (!items.empty())
             addGroup(juce::String("grp_") + gName, gName, std::move(items));
@@ -411,12 +426,12 @@ juce::AudioProcessorValueTreeState::ParameterLayout OpenVirusAProcessor::createP
     for (const auto& d : kDeepParams) {
         deepGrp->addChild(std::make_unique<juce::AudioParameterInt>(
             juce::ParameterID{ d.id, 1 }, d.name,
-            static_cast<int>(d.minVal), static_cast<int>(d.maxVal), static_cast<int>(d.defaultVal)));
+            static_cast<int>(d.minVal), static_cast<int>(d.maxVal), static_cast<int>(d.defaultVal), lcdText(d)));
     }
     for (const auto& c : kControlParams) {
         deepGrp->addChild(std::make_unique<juce::AudioParameterInt>(
             juce::ParameterID{ c.id, 1 }, c.name,
-            static_cast<int>(c.minVal), static_cast<int>(c.maxVal), static_cast<int>(c.defaultVal)));
+            static_cast<int>(c.minVal), static_cast<int>(c.maxVal), static_cast<int>(c.defaultVal), lcdText(c)));
     }
     layout.add(std::move(deepGrp));
 
