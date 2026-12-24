@@ -2480,7 +2480,8 @@ bool OpenVirusAProcessor::importSysexFromFile(const juce::File& file) {
         }
         rebuildPatchManagerBanks();
     }
-    setToastMessage("Imported " + juce::String(static_cast<int>(dumps.size())) + " patch(es)");
+    setToastMessage("Imported " + juce::String(static_cast<int>(dumps.size())) + " patch(es) ("
+                    + juce::String(static_cast<int>(nvramWrites.size())) + " to RAM)");
     return true;
 }
 

@@ -615,6 +615,23 @@ int main() {
               "Repeated identical toasts re-display after clearing");
     }
 
+    // SysEx import toast counts only the dumps stored to RAM A/B (a ROM C dump is not stored).
+    {
+        auto ip = std::make_unique<OpenVirusAProcessor>();
+        const std::array<uint8_t, 256> patch{};
+        auto syx = virusa::params::makeSingleDumpSysex(3u, 0u, patch.data());
+        const auto ramDump = virusa::params::makeSingleDumpSysex(1u, 5u, patch.data());
+        syx.insert(syx.end(), ramDump.begin(), ramDump.end());
+        const auto tmpSyx = juce::File::getSpecialLocation(juce::File::tempDirectory)
+                                .getChildFile("openam_virusa_import_count_" +
+                                              juce::String(juce::Random::getSystemRandom().nextInt64()) + ".syx");
+        tmpSyx.replaceWithData(syx.data(), syx.size());
+        check(ip->importSysexFromFile(tmpSyx) &&
+                  juce::String(ip->getUiSnapshot().statusToast) == "Imported 2 patch(es) (1 to RAM)",
+              "SysEx import toast reports the RAM count");
+        (void)tmpSyx.deleteFile();
+    }
+
     // 11. Teardown spring-return of Pitch wheel and restored-size clamping.
     {
         proc->uiPitchWheelNorm(0.6f);
