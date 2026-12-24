@@ -256,14 +256,6 @@ public:
         return isPluginHelperProcessName(exe);
     }
 
-private:
-
-    static juce::String lockNameFor(const juce::File &file)
-    {
-        const auto h = static_cast<uint64_t>(file.getFullPathName().hashCode64());
-        return "OpenAMSuite_Session_" + juce::String::toHexString(static_cast<juce::int64>(h));
-    }
-
     juce::File standaloneSettingsFile() const
     {
         juce::PropertiesFile::Options options;
@@ -272,6 +264,14 @@ private:
         options.osxLibrarySubFolder = "Application Support";
         options.folderName = "";
         return options.getDefaultFile();
+    }
+
+private:
+
+    static juce::String lockNameFor(const juce::File &file)
+    {
+        const auto h = static_cast<uint64_t>(file.getFullPathName().hashCode64());
+        return "OpenAMSuite_Session_" + juce::String::toHexString(static_cast<juce::int64>(h));
     }
 
     void attachListeners()

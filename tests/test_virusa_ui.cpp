@@ -1776,6 +1776,17 @@ int main() {
         check(loudPeak <= 0.96606f && loudPeak > 0.9f, "SoftClip holds a +6 dBFS sine at or below the -0.3 dB ceiling");
     }
 
+    // Crash recovery reads the file that the Standalone app writes (src/suite/LowLatencyStandaloneApp.cpp).
+    {
+        juce::PropertiesFile::Options standaloneOptions;
+        standaloneOptions.applicationName = "OpenAM-VirusA";
+        standaloneOptions.filenameSuffix = ".settings";
+        standaloneOptions.osxLibrarySubFolder = "Application Support";
+        const auto recoveryFile = proc->lastSessionForTesting().standaloneSettingsFile();
+        std::printf("SUITE-011 crash recovery reads %s\n", recoveryFile.getFullPathName().toRawUTF8());
+        check(recoveryFile == standaloneOptions.getDefaultFile(), "Crash recovery checks the Standalone app settings file");
+    }
+
     std::printf("[SUMMARY] test_virusa_ui: %d passed, %d failed\n", gPass, gFail);
     return (gFail == 0) ? 0 : 1;
 }

@@ -188,6 +188,7 @@ public:
     void getPanelPotRawArray(std::array<uint8_t, 32>& out) const;
     void setToastMessage(const juce::String& msg);
     void setUserBanksRootForTesting(const juce::File& root) { userBanksRoot_ = root; }
+    suite::LastSessionState& lastSessionForTesting() { return lastSession_; }
 
     // Direct relaxed atomic telemetry for fast UI/test inspection
     std::atomic<float> pitchBendNow{ 0.0f };
