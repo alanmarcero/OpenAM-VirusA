@@ -1631,6 +1631,26 @@ int main() {
         }
     }
 
+    // SoftClip passes a -6 dBFS 1 kHz sine bit-identical and holds a +6 dBFS sine at the ceiling.
+    {
+        suite::SafetyLimiter lim;
+        lim.prepare(48000.0);
+        lim.setMode(suite::SafetyLimiter::Mode::SoftClip);
+        std::vector<float> sineIn(4800), clipL(4800), clipR(4800);
+        for (size_t i = 0; i < sineIn.size(); ++i)
+            sineIn[i] = 0.5012f * std::sin(2.0f * juce::MathConstants<float>::pi * 1000.0f * static_cast<float>(i) / 48000.0f);
+        clipL = sineIn;
+        clipR = sineIn;
+        lim.process(clipL.data(), clipR.data(), static_cast<int>(clipL.size()));
+        check(clipL == sineIn && clipR == sineIn, "SoftClip passes a -6 dBFS sine unchanged");
+        for (size_t i = 0; i < sineIn.size(); ++i)
+            clipL[i] = clipR[i] = 3.981f * sineIn[i];
+        lim.process(clipL.data(), clipR.data(), static_cast<int>(clipL.size()));
+        const float loudPeak = std::abs(*std::max_element(clipL.begin(), clipL.end(),
+                                                          [](float a, float b) { return std::abs(a) < std::abs(b); }));
+        check(loudPeak <= 0.96606f && loudPeak > 0.9f, "SoftClip holds a +6 dBFS sine at or below the -0.3 dB ceiling");
+    }
+
     std::printf("[SUMMARY] test_virusa_ui: %d passed, %d failed\n", gPass, gFail);
     return (gFail == 0) ? 0 : 1;
 }
