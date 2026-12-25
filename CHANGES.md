@@ -1,5 +1,8 @@
 # OpenAM-VirusA changes
 
+## 1.0.5
+- Set JUCEApplicationBase::createInstance in OpenAMVirusAShot before GUI initialization for headless X11 menu verification.
+
 ## 1.0.4
 - Osc 1 and Osc 2 Wave Select show Sin, Tri and 3 to 64 in the host, the knob tooltip, the Deep drawer and the Value menu, as the OS 2.80 display does. They showed 0 to 63, so every wave after Tri read one lower than the display.
 - The < and > patch button tooltips no longer promise hold to repeat. Each click steps one patch.
