@@ -1,5 +1,11 @@
 # OpenAM-VirusA changes
 
+## 1.0.4
+- Osc 1 and Osc 2 Wave Select show Sin, Tri and 3 to 64 in the host, the knob tooltip, the Deep drawer and the Value menu, as the OS 2.80 display does. They showed 0 to 63, so every wave after Tri read one lower than the display.
+- The < and > patch button tooltips no longer promise hold to repeat. Each click steps one patch.
+- Osc Init Phase and Analog Boost Intensity show Off at 0, as the OS 2.80 display does. They showed 0.
+- Arp Pattern shows 1 to 32, as the OS 2.80 display does. It showed 0 to 31.
+
 ## 1.0.3
 - Fast host automation reaches the firmware intact, at most as fast as a MIDI cable carries it. A change every 16 samples overflowed the OS 2.80 MIDI input, left wrong values on the board and played the next note 5.5 dB quieter until the program was loaded again.
 - The Deep drawer mixer strips set the level and pan of their own part. They sent CC 7 and CC 10 on the MIDI channel with the part's number, which a part on another channel ignores.
