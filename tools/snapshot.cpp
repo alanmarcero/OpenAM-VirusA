@@ -113,6 +113,7 @@ uint64_t bit(int idx) noexcept {
 } // namespace
 
 int main(int argc, char** argv) {
+    juce::JUCEApplicationBase::createInstance = []() -> juce::JUCEApplicationBase* { return nullptr; };
     juce::ScopedJuceInitialiser_GUI init;
 
     bool verifyOnly = false;
