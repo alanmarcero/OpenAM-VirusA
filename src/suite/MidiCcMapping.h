@@ -515,7 +515,13 @@ public:
             }
             if (count <= 260) {
                 const int step = count <= 130 ? 5 : 10;
-                const int anchor = (lo == 0 && hi == 254) ? 127 : 0;
+                const int mid = (lo + hi + 1) / 2;
+                const auto midTxt = parameter.getText(parameter.convertTo0to1(static_cast<float>(mid)), 16).trim();
+                const bool bipolarMid = (lo == 0 && (hi == 127 || hi == 254))
+                                        && (midTxt == "0" || midTxt == "+0" || midTxt == "00"
+                                            || midTxt == "+00" || midTxt.equalsIgnoreCase("center")
+                                            || midTxt.equalsIgnoreCase("c"));
+                const int anchor = (lo == 0 && hi == 254) ? 127 : (bipolarMid ? mid : 0);
                 int prev = lo - 1;
                 auto pushInt = [&](int v) {
                     v = juce::jlimit(lo, hi, v);
@@ -600,26 +606,29 @@ public:
         auto *entry = find(id);
         if (entry == nullptr)
             return;
+        const auto curText = entry->parameter.getCurrentValueAsText();
         auto *aw = new juce::AlertWindow("Enter Value: " + entry->parameter.getName(64),
-                                         "Current: " + entry->parameter.getCurrentValueAsText(),
+                                         "Current: " + curText,
                                          juce::MessageBoxIconType::NoIcon, &anchor);
-        aw->addTextEditor("val", juce::String(entry->effectiveValue()), "Value:");
+        aw->addTextEditor("val", curText, "Value:");
         aw->addButton("OK", 1, juce::KeyPress(juce::KeyPress::returnKey));
         aw->addButton("Cancel", 0, juce::KeyPress(juce::KeyPress::escapeKey));
         aw->enterModalState(true,
-            juce::ModalCallbackFunction::create([this, aw, paramId = std::move(id),
+            juce::ModalCallbackFunction::create([this, paramId = std::move(id),
+                                                 safeAw = juce::Component::SafePointer<juce::AlertWindow>(aw),
                                                  safe = juce::Component::SafePointer<juce::Component>(&anchor)](int res) {
-                if (res != 1 || safe == nullptr)
+                if (res != 1 || safe == nullptr || safeAw == nullptr)
                     return;
                 auto *e = find(paramId);
                 if (e == nullptr)
                     return;
-                const auto txt = aw->getTextEditorContents("val").trim();
+                const auto txt = safeAw->getTextEditorContents("val").trim();
                 if (txt.isEmpty())
                     return;
-                const auto rng = e->parameter.getNormalisableRange();
-                const float parsed = std::clamp(txt.getFloatValue(), rng.start, rng.end);
-                setNormalizedParam(*e, e->parameter.convertTo0to1(parsed));
+                const float norm = e->parameter.getValueForText(txt);
+                if (!std::isfinite(norm))
+                    return;
+                setNormalizedParam(*e, std::clamp(norm, 0.0f, 1.0f));
             }),
             true);
     }

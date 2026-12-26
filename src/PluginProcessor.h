@@ -63,6 +63,9 @@ public:
         uint8_t  globalBuffer[128]{};
         char     multiName[11]{};
         uint8_t  multiPart0OutSel = 1;
+        uint8_t  multiPartVol[16]{};
+        uint8_t  multiPartPan[16]{};
+        bool     hasMultiParts = false;
         uint64_t heldNotesLo = 0;
         uint64_t heldNotesHi = 0;
         float    pitchBend = 0.0f;   // -1..+1

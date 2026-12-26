@@ -4,6 +4,7 @@
 #include "PluginProcessor.h"
 #include "VirusAParams.h"
 #include "VirusAPresets.h"
+#include "ui/VirusALcdFont.h"
 
 #include <algorithm>
 #include <cmath>
@@ -1813,6 +1814,148 @@ int main() {
         const auto recoveryFile = proc->lastSessionForTesting().standaloneSettingsFile();
         std::printf("SUITE-011 crash recovery reads %s\n", recoveryFile.getFullPathName().toRawUTF8());
         check(recoveryFile == standaloneOptions.getDefaultFile(), "Crash recovery checks the Standalone app settings file");
+    }
+
+    // VA-c8..VA-c16 + Wave 2 UI Bug-Bash Regression Suite
+    {
+        auto regEd = std::make_unique<OpenVirusAEditor>(*proc);
+        regEd->setSize(virusa::ui::kCanvasW, virusa::ui::kHeroH);
+        auto& regPanel = regEd->panel();
+
+        // VA-c8: HD44780 mirrored CGRAM codes 0x08..0x0F decode slot (ch & 7)
+        uint8_t cgram[64]{};
+        cgram[3] = 0x15u;
+        check(virusa::ui::hd44780GlyphRow(0x08u, 3, cgram) == 0x15u &&
+              virusa::ui::hd44780GlyphRow(0x00u, 3, cgram) == 0x15u,
+              "VA-c8: HD44780 mirrored CGRAM 0x08..0x0F decodes custom glyphs (MIDI activity icon)");
+
+        // VA-c9 & VA-c12: Multi Mix strips read actual Multi part Vol/Pan and provide right-click Value menu
+        auto mSnap = proc->getUiSnapshot();
+        mSnap.hasMultiParts = true;
+        mSnap.multiPartVol[0] = 73;
+        mSnap.multiPartPan[0] = 28;
+        mSnap.multiPartVol[10] = 114;
+        mSnap.multiPartPan[10] = 96;
+        regEd->deepDrawer().syncMultiFromSnapshot(mSnap);
+        check(regEd->deepDrawer().multiPartVolume(0) == 73 &&
+              regEd->deepDrawer().multiPartPan(0) == 28 &&
+              regEd->deepDrawer().multiPartVolume(10) == 114 &&
+              regEd->deepDrawer().multiPartPan(10) == 96,
+              "VA-c9: Multi Mix strips adopt actual Multi part volume and pan without 100/64 jump");
+
+        std::vector<int> multiPanVals;
+        auto multiPanMenu = regEd->deepDrawer().buildMultiCellContextMenu(0, true, multiPanVals);
+        check(multiPanMenu.getNumItems() >= 3 &&
+              std::find(multiPanVals.begin(), multiPanVals.end(), 64) != multiPanVals.end(),
+              "VA-c12: Multi Mix Pan context menu exposes Value submenu including +0 center (64)");
+        check(regEd->deepDrawer().applyMultiCellContextMenuResult(0, true, 2, multiPanVals) &&
+              regEd->deepDrawer().multiPartPan(0) == 64,
+              "VA-c12: Multi Mix Pan context menu Reset to Default centers part pan at 64");
+
+        // VA-c10: F1+F2 linked filter Value menu applies to both Filter 1 and Filter 2
+        juce::PopupMenu resMenu;
+        std::vector<float> resVals;
+        virusa::ui::buildParamContextMenu(proc->midiCc(), regEd->look(), "flt_resonance", resMenu, resVals);
+        check(resVals.size() >= 5 &&
+              virusa::ui::applyParamContextMenuResult(*proc, "flt_resonance", "flt_res2", 20004, resVals),
+              "VA-c10: applyParamContextMenuResult succeeds on F1+F2 linked filter");
+        const auto* r1 = proc->apvts().getParameter("flt_resonance");
+        const auto* r2 = proc->apvts().getParameter("flt_res2");
+        check(r1 != nullptr && r2 != nullptr && std::abs(r1->getValue() - r2->getValue()) < 1e-4f,
+              "VA-c10: F1+F2 linked Value menu sets both Filter 1 and Filter 2 identically");
+
+        // VA-c11 & ATC1-c11: Bipolar 0..127 Value submenu includes center 64 (+0) and parses formatted text
+        juce::PopupMenu semiMenu;
+        std::vector<float> semiVals;
+        virusa::ui::buildParamContextMenu(proc->midiCc(), regEd->look(), "osc2_semitone", semiMenu, semiVals);
+        auto* pSemi = proc->apvts().getParameter("osc2_semitone");
+        bool foundCenter64 = false;
+        for (float nv : semiVals) {
+            if (pSemi != nullptr && juce::roundToInt(pSemi->convertFrom0to1(nv)) == 64)
+                foundCenter64 = true;
+        }
+        check(foundCenter64, "VA-c11: Bipolar 0..127 Value submenu includes exact +0 center (64)");
+        check(pSemi != nullptr &&
+              juce::roundToInt(pSemi->convertFrom0to1(pSemi->getValueForText("12"))) == 76 &&
+              juce::roundToInt(pSemi->convertFrom0to1(pSemi->getValueForText("+0"))) == 64,
+              "ATC1-c11: Bipolar parameter parses formatted '12' -> 76 and '+0' -> 64");
+
+        // VA-c16: ExtendedSettingsDialog Interface & HW ROM status label is top-left aligned without clipping
+        if (auto* setBtn = findButtonByText(*regEd, "SETTINGS")) {
+            if (setBtn->onClick != nullptr)
+                setBtn->onClick();
+            juce::TabbedComponent* tabs = findDescendant<juce::TabbedComponent>(*regEd, [](const juce::TabbedComponent&) { return true; });
+            juce::Label* romLbl = nullptr;
+            if (tabs != nullptr) {
+                for (int t = 0; t < tabs->getNumTabs() && romLbl == nullptr; ++t) {
+                    auto* tabComp = tabs->getTabContentComponent(t);
+                    if (auto* vp = dynamic_cast<juce::Viewport*>(tabComp))
+                        tabComp = vp->getViewedComponent();
+                    if (tabComp != nullptr) {
+                        romLbl = findDescendant<juce::Label>(*tabComp, [](const juce::Label& l) {
+                            return l.getText().contains("SHA-256:");
+                        });
+                    }
+                }
+            }
+            check(romLbl != nullptr &&
+                  romLbl->getJustificationType() == juce::Justification::topLeft &&
+                  romLbl->getHeight() >= 160,
+                  "VA-c16: Interface & HW ROM status label uses top-left justification and unclipped height");
+            if (setBtn->onClick != nullptr)
+                setBtn->onClick();
+        }
+
+        // Wave 2: Double-click & resetParamToDefault clear active MIDI CC override even when host param equals default
+        if (auto* uDet = proc->apvts().getParameter("openam_unison_detune")) {
+            uDet->setValueNotifyingHost(uDet->getDefaultValue());
+            const float defRaw = uDet->convertFrom0to1(uDet->getDefaultValue());
+            proc->midiCc().assignCc("openam_unison_detune", 93);
+            proc->midiCc().applyCc(93, 127);
+            check(std::abs(proc->midiCc().valueFor("openam_unison_detune") - defRaw) > 5.0f,
+                  "CC override moves effective value away from default while host stays at default");
+            const juce::Point<float> detPt(1568.0f, 507.0f);
+            regPanel.mouseDoubleClick(makeMouse(regPanel, detPt, juce::ModifierKeys::leftButtonModifier, detPt, 2));
+            check(std::abs(proc->midiCc().valueFor("openam_unison_detune") - defRaw) < 0.05f,
+                  "Wave 2: Double-click clears MIDI CC override even when host param equals default");
+            proc->midiCc().applyCc(93, 127);
+            proc->midiCc().resetParamToDefault("openam_unison_detune");
+            check(std::abs(proc->midiCc().valueFor("openam_unison_detune") - defRaw) < 0.05f,
+                  "Wave 2: resetParamToDefault clears MIDI CC override even when host param equals default");
+            proc->midiCc().assignCc("openam_unison_detune", -1);
+        }
+
+        // Wave 2: Off-keybed glissando drag releases stuck mouse note & JUCE 8 secondary right-button mouseUp guard
+        const auto kb = regPanel.keybedLogicalRect();
+        const juce::Point<float> keyPt(kb.getX() + 25.0f, kb.getBottom() - 20.0f);
+        regPanel.mouseDown(makeMouse(regPanel, keyPt, juce::ModifierKeys::leftButtonModifier, keyPt));
+        pumpAudio(*proc);
+        check(proc->heldNotesLo.load() != 0ULL || proc->heldNotesHi.load() != 0ULL,
+              "Keybed mouseDown triggers note-on");
+        regPanel.mouseUp(makeMouse(regPanel, keyPt, juce::ModifierKeys::rightButtonModifier, keyPt));
+        pumpAudio(*proc);
+        check(proc->heldNotesLo.load() != 0ULL || proc->heldNotesHi.load() != 0ULL,
+              "Wave 2: Secondary right-button mouseUp does not kill active left-button keybed note");
+        const juce::Point<float> offKbPt(kb.getX() + 25.0f, kb.getY() - 30.0f);
+        regPanel.mouseDrag(makeMouse(regPanel, offKbPt, juce::ModifierKeys::leftButtonModifier, keyPt));
+        pumpAudio(*proc);
+        check(proc->heldNotesLo.load() == 0ULL && proc->heldNotesHi.load() == 0ULL,
+              "Wave 2: Off-keybed glissando drag immediately releases held mouse note");
+        regPanel.mouseUp(makeMouse(regPanel, offKbPt, juce::ModifierKeys::leftButtonModifier, keyPt));
+
+        // TX81Z-c13: Right-click + 1px drag on top-bar button never fires onClick
+        if (auto* syxBtn = findButtonByText(*regEd, "SYX")) {
+            bool rightFired = false;
+            auto orig = syxBtn->onClick;
+            syxBtn->onClick = [&]() { rightFired = true; };
+            auto* bc = static_cast<juce::Component*>(syxBtn);
+            const juce::Point<float> p0(8.0f, 8.0f);
+            bc->mouseDown(makeMouse(*syxBtn, p0, juce::ModifierKeys::rightButtonModifier, p0));
+            bc->mouseDrag(makeMouse(*syxBtn, p0.translated(1.0f, 1.0f), juce::ModifierKeys::rightButtonModifier, p0));
+            bc->mouseUp(makeMouse(*syxBtn, p0.translated(1.0f, 1.0f), juce::ModifierKeys::rightButtonModifier, p0));
+            syxBtn->onClick = std::move(orig);
+            check(!rightFired, "TX81Z-c13: Right-click + 1px drag on top-bar button does not fire onClick");
+        }
     }
 
     // Patch Volume changes every 16 samples: the board keeps the host value, and the next note plays as in a run

@@ -47,11 +47,21 @@ public:
     void mouseDown(const juce::MouseEvent &e) override
     {
         dragStarted_ = false;
+        menuGesture_ = e.mods.isPopupMenu() || e.mods.isAltDown();
+        if (menuGesture_) {
+            setState(juce::Button::buttonNormal);
+            return;
+        }
         juce::TextButton::mouseDown(e);
     }
 
     void mouseDrag(const juce::MouseEvent &e) override
     {
+        if (menuGesture_ || e.mods.isPopupMenu() || e.mods.isAltDown()) {
+            menuGesture_ = true;
+            setState(juce::Button::buttonNormal);
+            return;
+        }
         if (dragStarted_ || e.getDistanceFromDragStart() < 6 || !renderWavFile) {
             juce::TextButton::mouseDrag(e);
             return;
@@ -65,6 +75,12 @@ public:
     void mouseUp(const juce::MouseEvent &e) override
     {
         dragStarted_ = false;
+        const bool suppress = menuGesture_ || e.mods.isPopupMenu() || e.mods.isAltDown();
+        menuGesture_ = false;
+        if (suppress) {
+            setState(juce::Button::buttonNormal);
+            return;
+        }
         juce::TextButton::mouseUp(e);
     }
 
@@ -97,6 +113,7 @@ public:
 
 private:
     bool dragStarted_ = false;
+    bool menuGesture_ = false;
 };
 
 // Drag-to-DAW MIDI clip button: exports arp/sequencer pattern as a Standard MIDI File (.mid) on drag.
@@ -116,11 +133,21 @@ public:
     void mouseDown(const juce::MouseEvent &e) override
     {
         dragStarted_ = false;
+        menuGesture_ = e.mods.isPopupMenu() || e.mods.isAltDown();
+        if (menuGesture_) {
+            setState(juce::Button::buttonNormal);
+            return;
+        }
         juce::TextButton::mouseDown(e);
     }
 
     void mouseDrag(const juce::MouseEvent &e) override
     {
+        if (menuGesture_ || e.mods.isPopupMenu() || e.mods.isAltDown()) {
+            menuGesture_ = true;
+            setState(juce::Button::buttonNormal);
+            return;
+        }
         if (dragStarted_ || e.getDistanceFromDragStart() < 6 || !renderMidiFile) {
             juce::TextButton::mouseDrag(e);
             return;
@@ -134,6 +161,12 @@ public:
     void mouseUp(const juce::MouseEvent &e) override
     {
         dragStarted_ = false;
+        const bool suppress = menuGesture_ || e.mods.isPopupMenu() || e.mods.isAltDown();
+        menuGesture_ = false;
+        if (suppress) {
+            setState(juce::Button::buttonNormal);
+            return;
+        }
         juce::TextButton::mouseUp(e);
     }
 
@@ -169,6 +202,7 @@ public:
 
 private:
     bool dragStarted_ = false;
+    bool menuGesture_ = false;
 };
 
 } // namespace suite

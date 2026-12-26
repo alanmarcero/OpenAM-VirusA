@@ -804,15 +804,15 @@ void VirusALook::drawVirusLcd(juce::Graphics& g, juce::Rectangle<float> bezel,
         g.fillRect(glass);
     }
 
-    // Crisp 2x16 matrix of 5x8 LCD pixels with subtle shadow on backing reflector.
+    // Crisp 2x16 matrix of 5x8 LCD pixels matching LM16255 contrast & fill factor.
     const float padX = 9.0f;
     const float padY = 6.5f;
     const float cellW = (glass.getWidth() - padX * 2.0f) / 16.0f;
-    const float cellH = (glass.getHeight() - padY * 2.0f - 4.0f) * 0.5f;
-    const float dotPitchX = (cellW - 2.4f) / 5.0f;
-    const float dotPitchY = cellH / 8.0f;
-    const float dotW = std::max(1.2f, dotPitchX - 0.55f);
-    const float dotH = std::max(1.2f, dotPitchY - 0.55f);
+    const float cellH = (glass.getHeight() - padY * 2.0f) * 0.5f;
+    const float dotPitchX = (cellW - 2.6f) / 5.0f;
+    const float dotPitchY = (cellH - 3.0f) / 8.0f;
+    const float dotW = std::max(1.25f, dotPitchX * 0.82f);
+    const float dotH = std::max(1.25f, dotPitchY * 0.82f);
 
     juce::RectangleList<float> offDots;
     juce::RectangleList<float> shadowDots;
@@ -823,7 +823,7 @@ void VirusALook::drawVirusLcd(juce::Graphics& g, juce::Rectangle<float> bezel,
 
     for (int line = 0; line < 2; ++line) {
         const uint8_t* src = (line == 0) ? raw0 : raw1;
-        const float ly = glass.getY() + padY + static_cast<float>(line) * (cellH + 4.0f);
+        const float ly = glass.getY() + padY + static_cast<float>(line) * cellH + 0.8f;
         for (int c = 0; c < 16; ++c) {
             const float lx = glass.getX() + padX + static_cast<float>(c) * cellW + 1.2f;
             const uint8_t ch = (src != nullptr && displayOn) ? src[c] : static_cast<uint8_t>(' ');
@@ -834,25 +834,26 @@ void VirusALook::drawVirusLcd(juce::Graphics& g, juce::Rectangle<float> bezel,
                     const float px = lx + static_cast<float>(colIdx) * dotPitchX;
                     const bool on = ((bits >> (4 - colIdx)) & 1u) != 0;
                     if (!on) {
-                        offDots.addWithoutMerging(juce::Rectangle<float>(px, py, dotW, dotH));
+                        if (row < 7)
+                            offDots.addWithoutMerging(juce::Rectangle<float>(px, py, dotW, dotH));
                         continue;
                     }
-                    shadowDots.addWithoutMerging(juce::Rectangle<float>(px + 0.55f, py + 0.70f, dotW, dotH));
+                    shadowDots.addWithoutMerging(juce::Rectangle<float>(px + 0.55f, py + 0.75f, dotW, dotH));
                     onDots.addWithoutMerging(juce::Rectangle<float>(px, py, dotW, dotH));
                 }
             }
         }
     }
     if (!offDots.isEmpty()) {
-        g.setColour(juce::Colour(0xff355e04).withAlpha(displayOn ? 0.14f : 0.08f));
+        g.setColour(juce::Colour(0xff072c07).withAlpha(displayOn ? 0.11f : 0.06f));
         g.fillRectList(offDots);
     }
     if (!shadowDots.isEmpty()) {
-        g.setColour(juce::Colour(0xff1b3f04).withAlpha(0.28f));
+        g.setColour(juce::Colour(0xff052205).withAlpha(0.24f));
         g.fillRectList(shadowDots);
     }
     if (!onDots.isEmpty()) {
-        g.setColour(col::lcdPixelOn);
+        g.setColour(juce::Colour(0xff052205).withAlpha(0.96f));
         g.fillRectList(onDots);
     }
 

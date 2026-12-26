@@ -48,6 +48,48 @@ struct ToolbarTheme
     }
 };
 
+// Guard standard buttons so right-click or Alt-click (including 1-2 px drag) never fires onClick.
+template <typename Btn>
+class NoMenuClick final : public Btn
+{
+public:
+    using Btn::Btn;
+
+    void mouseDown(const juce::MouseEvent &e) override
+    {
+        menuGesture_ = e.mods.isPopupMenu() || e.mods.isAltDown();
+        if (menuGesture_) {
+            this->setState(juce::Button::buttonNormal);
+            return;
+        }
+        Btn::mouseDown(e);
+    }
+
+    void mouseDrag(const juce::MouseEvent &e) override
+    {
+        if (menuGesture_ || e.mods.isPopupMenu() || e.mods.isAltDown()) {
+            menuGesture_ = true;
+            this->setState(juce::Button::buttonNormal);
+            return;
+        }
+        Btn::mouseDrag(e);
+    }
+
+    void mouseUp(const juce::MouseEvent &e) override
+    {
+        const bool suppress = menuGesture_ || e.mods.isPopupMenu() || e.mods.isAltDown();
+        menuGesture_ = false;
+        if (suppress) {
+            this->setState(juce::Button::buttonNormal);
+            return;
+        }
+        Btn::mouseUp(e);
+    }
+
+private:
+    bool menuGesture_ = false;
+};
+
 // Unified 30px top commercial toolbar docked above the hardware front panel (zero distortion to panel layout).
 class SuiteToolbar final : public juce::Component
 {
@@ -354,7 +396,7 @@ public:
         r.removeFromLeft(1);
         abBBtn_.setBounds(r.removeFromLeft(22));
         r.removeFromLeft(2);
-        abCopyBtn_.setBounds(r.removeFromLeft(34));
+        abCopyBtn_.setBounds(r.removeFromLeft(42));
         r.removeFromLeft(gap * 2);
 
         // Right-aligned utilities
@@ -440,15 +482,15 @@ private:
     bool showPostFx_ = true;
     bool showKbToggle_ = true;
 
-    juce::TextButton prevBtn_{"<"}, patchBtn_{"Init  v"}, nextBtn_{">"};
-    juce::TextButton undoBtn_{"<-"}, redoBtn_{"->"};
-    juce::TextButton abABtn_{"A"}, abBBtn_{"B"}, abCopyBtn_{"A>B"};
-    juce::TextButton panicBtn_{"PANIC"};
+    NoMenuClick<juce::TextButton> prevBtn_{"<"}, patchBtn_{"Init  v"}, nextBtn_{">"};
+    NoMenuClick<juce::TextButton> undoBtn_{"<-"}, redoBtn_{"->"};
+    NoMenuClick<juce::TextButton> abABtn_{"A"}, abBBtn_{"B"}, abCopyBtn_{"A>B"};
+    NoMenuClick<juce::TextButton> panicBtn_{"PANIC"};
     juce::Slider volSlider_;
-    juce::TextButton limBtn_{"SOFT"}, lockVolBtn_{"LCK"};
+    NoMenuClick<juce::TextButton> limBtn_{"SOFT"}, lockVolBtn_{"LCK"};
     WavDragButton wavBtn_{"WAV"};
     MidiDragButton midBtn_{"MID"};
-    juce::TextButton fxBtn_{"FX"}, kbBtn_{"KB"}, settingsBtn_{"Setup"};
+    NoMenuClick<juce::TextButton> fxBtn_{"FX"}, kbBtn_{"KB"}, settingsBtn_{"Setup"};
     juce::ComboBox zoomBox_;
 
     juce::Rectangle<int> meterBounds_;

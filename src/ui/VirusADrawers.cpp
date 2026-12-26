@@ -43,12 +43,49 @@ VirusADeepDrawer::VirusADeepDrawer(OpenVirusAProcessor& proc, VirusALook& look)
     setTitle("Deep OS 2.80 Editor");
     multiVol_.fill(100);
     multiPan_.fill(64);
+    syncMultiFromSnapshot(proc_.getUiSnapshot());
     setInterceptsMouseClicks(true, true);
 }
 
 VirusADeepDrawer::~VirusADeepDrawer() {
     juce::PopupMenu::dismissAllActiveMenus();
     endActiveDrag();
+}
+
+void VirusADeepDrawer::syncMultiFromSnapshot(const OpenVirusAProcessor::UiSnapshotPod& snap) noexcept {
+    if (!snap.hasMultiParts)
+        return;
+    int draggedPart = -1;
+    bool draggedPan = false;
+    if (dragCell_ >= 0 && dragCell_ < static_cast<int>(cells_.size())) {
+        draggedPart = cells_[static_cast<size_t>(dragCell_)].multiPart;
+        draggedPan = cells_[static_cast<size_t>(dragCell_)].isPan;
+    }
+    for (size_t p = 0; p < 16u; ++p) {
+        const bool skipVol = (static_cast<int>(p) == draggedPart && !draggedPan);
+        const bool skipPan = (static_cast<int>(p) == draggedPart && draggedPan);
+        if (!skipVol)
+            multiVol_[p] = static_cast<int>(snap.multiPartVol[p] & 0x7Fu);
+        if (!skipPan)
+            multiPan_[p] = static_cast<int>(snap.multiPartPan[p] & 0x7Fu);
+    }
+}
+
+void VirusADeepDrawer::refreshValues() {
+    syncMultiFromSnapshot(proc_.getUiSnapshot());
+    repaint();
+}
+
+int VirusADeepDrawer::multiPartVolume(int part0to15) const noexcept {
+    if (part0to15 < 0 || part0to15 >= 16)
+        return 100;
+    return multiVol_[static_cast<size_t>(part0to15)];
+}
+
+int VirusADeepDrawer::multiPartPan(int part0to15) const noexcept {
+    if (part0to15 < 0 || part0to15 >= 16)
+        return 64;
+    return multiPan_[static_cast<size_t>(part0to15)];
 }
 
 void VirusADeepDrawer::endActiveDrag() {
@@ -64,6 +101,8 @@ void VirusADeepDrawer::setActiveTab(int tabIdx) {
     if (clamped == activeTab_)
         return;
     activeTab_ = clamped;
+    if (activeTab_ == 6)
+        syncMultiFromSnapshot(proc_.getUiSnapshot());
     rebuildCells();
     repaint();
 }
@@ -185,16 +224,23 @@ void VirusADeepDrawer::paint(juce::Graphics& g) {
     for (size_t i = 0; i < cells_.size(); ++i) {
         const auto& cell = cells_[i];
         const bool drag = (static_cast<int>(i) == dragCell_);
+        const bool hov = (static_cast<int>(i) == hoverCell_);
         if (cell.multiPart >= 0) {
-            const float norm = cell.isPan
-                ? (static_cast<float>(multiPan_[static_cast<size_t>(cell.multiPart)]) / 127.0f)
-                : (static_cast<float>(multiVol_[static_cast<size_t>(cell.multiPart)]) / 127.0f);
+            const int rawV = cell.isPan
+                ? multiPan_[static_cast<size_t>(cell.multiPart)]
+                : multiVol_[static_cast<size_t>(cell.multiPart)];
+            const float norm = static_cast<float>(rawV) / 127.0f;
             const float d = std::min(34.0f, std::min(cell.bounds.getWidth(), cell.bounds.getHeight()) * 0.62f);
-            VirusALook::drawVirusKnobBody(g, cell.bounds.getCentreX(), cell.bounds.getCentreY() - 5.0f,
-                                          d, norm, false, drag);
+            VirusALook::drawVirusKnobBody(g, cell.bounds.getCentreX(), cell.bounds.getCentreY() - 6.0f,
+                                          d, norm, hov, drag);
+            const int panSigned = rawV - 64;
+            const juce::String valStr = cell.isPan
+                ? (panSigned == 0 ? juce::String("+0")
+                                  : (panSigned > 0 ? ("+" + juce::String(panSigned)) : juce::String(panSigned)))
+                : juce::String(rawV);
             g.setColour(col::inkSilver);
-            g.setFont(look_.fontCond(8.8f, 0.04f));
-            g.drawText(cell.isPan ? "PAN" : "VOL",
+            g.setFont(look_.fontCond(8.4f, 0.04f));
+            g.drawText(cell.isPan ? ("PAN " + valStr) : ("VOL " + valStr),
                        cell.bounds.withTop(cell.bounds.getBottom() - 14.0f).toNearestInt(),
                        juce::Justification::centred, false);
             continue;
@@ -219,7 +265,7 @@ void VirusADeepDrawer::paint(juce::Graphics& g) {
         const float kcx = cell.bounds.getCentreX();
         const float kcy = cell.bounds.getY() + cell.bounds.getHeight() * 0.39f;
         look_.drawKnobScale(g, kcx, kcy, d, params::ScaleStyle::Discrete, false, true);
-        VirusALook::drawVirusKnobBody(g, kcx, kcy, d, norm, false, drag);
+        VirusALook::drawVirusKnobBody(g, kcx, kcy, d, norm, hov, drag);
 
         g.setColour(col::inkWhite);
         g.setFont(look_.fontCond(10.6f, 0.04f));
@@ -251,6 +297,177 @@ int VirusADeepDrawer::hitTestCell(juce::Point<float> pt) const noexcept {
     return -1;
 }
 
+juce::PopupMenu VirusADeepDrawer::buildMultiCellContextMenu(int part0to15, bool isPan,
+                                                            std::vector<int>& outValues) const {
+    outValues.clear();
+    juce::PopupMenu menu;
+    menu.setLookAndFeel(&look_);
+    const int part = std::clamp(part0to15, 0, 15);
+    const int cur = isPan ? multiPan_[static_cast<size_t>(part)] : multiVol_[static_cast<size_t>(part)];
+    menu.addSectionHeader("PART " + juce::String(part + 1) + (isPan ? " PANORAMA" : " VOLUME"));
+
+    juce::PopupMenu valSub;
+    valSub.setLookAndFeel(&look_);
+    auto pushVal = [&](int v) {
+        const int clamped = std::clamp(v, 0, 127);
+        if (!outValues.empty() && outValues.back() >= clamped)
+            return;
+        const int itemId = 20000 + static_cast<int>(outValues.size());
+        outValues.push_back(clamped);
+        const int signedPan = clamped - 64;
+        const juce::String lbl = isPan
+            ? (signedPan == 0 ? juce::String("+0")
+                              : (signedPan > 0 ? ("+" + juce::String(signedPan)) : juce::String(signedPan)))
+            : juce::String(clamped);
+        valSub.addItem(itemId, lbl, true, cur == clamped);
+    };
+    if (isPan) {
+        pushVal(0);
+        for (int d = -60; d <= 60; d += 5)
+            pushVal(64 + d);
+        pushVal(127);
+    }
+    if (!isPan) {
+        for (int v = 0; v < 127; v += 5)
+            pushVal(v);
+        pushVal(127);
+    }
+    menu.addSubMenu("Value", valSub);
+    menu.addItem(2, isPan ? "Reset to Default (+0)" : "Reset to Default (100)");
+    menu.addItem(3, "Enter Value...");
+    return menu;
+}
+
+bool VirusADeepDrawer::applyMultiCellContextMenuResult(int part0to15, bool isPan,
+                                                       int sel, const std::vector<int>& values) {
+    if (sel == 0 || part0to15 < 0 || part0to15 >= 16)
+        return false;
+    if (sel == 3) {
+        promptMultiCellValueEntry(part0to15, isPan);
+        return true;
+    }
+    int nextVal = -1;
+    if (sel == 2)
+        nextVal = isPan ? 64 : 100;
+    if (sel >= 20000 && (sel - 20000) < static_cast<int>(values.size()))
+        nextVal = values[static_cast<size_t>(sel - 20000)];
+    if (nextVal < 0)
+        return false;
+    const int clamped = std::clamp(nextVal, 0, 127);
+    auto& slot = isPan ? multiPan_[static_cast<size_t>(part0to15)]
+                       : multiVol_[static_cast<size_t>(part0to15)];
+    slot = clamped;
+    proc_.uiSendSysExParam(params::SysExPage::PageA, static_cast<uint8_t>(part0to15),
+                           isPan ? 10 : 7, static_cast<uint8_t>(clamped));
+    repaint();
+    return true;
+}
+
+void VirusADeepDrawer::promptMultiCellValueEntry(int part0to15, bool isPan) {
+    if (part0to15 < 0 || part0to15 >= 16)
+        return;
+    const int cur = isPan ? multiPan_[static_cast<size_t>(part0to15)]
+                          : multiVol_[static_cast<size_t>(part0to15)];
+    const int curSigned = cur - 64;
+    const juce::String curTxt = isPan
+        ? (curSigned == 0 ? juce::String("+0")
+                          : (curSigned > 0 ? ("+" + juce::String(curSigned)) : juce::String(curSigned)))
+        : juce::String(cur);
+    const juce::String title = "Part " + juce::String(part0to15 + 1) + (isPan ? " Panorama (-64..+63)" : " Volume (0..127)");
+    auto* aw = new juce::AlertWindow("Enter Value: " + title, "Current: " + curTxt,
+                                     juce::MessageBoxIconType::NoIcon, this);
+    aw->addTextEditor("val", curTxt, "Value:");
+    aw->addButton("OK", 1, juce::KeyPress(juce::KeyPress::returnKey));
+    aw->addButton("Cancel", 0, juce::KeyPress(juce::KeyPress::escapeKey));
+    aw->enterModalState(true, juce::ModalCallbackFunction::create([part0to15, isPan,
+        safeAw = juce::Component::SafePointer<juce::AlertWindow>(aw),
+        safe = juce::Component::SafePointer<VirusADeepDrawer>(this)](int res) {
+        if (res != 1 || safe == nullptr || safeAw == nullptr)
+            return;
+        const auto txt = safeAw->getTextEditorContents("val").trim();
+        if (txt.isEmpty())
+            return;
+        int raw = 64;
+        if (!isPan) {
+            raw = std::clamp(txt.getIntValue(), 0, 127);
+        }
+        if (isPan) {
+            if (txt.equalsIgnoreCase("c") || txt.equalsIgnoreCase("center"))
+                raw = 64;
+            if (!txt.equalsIgnoreCase("c") && !txt.equalsIgnoreCase("center"))
+                raw = std::clamp(txt.getIntValue() + 64, 0, 127);
+        }
+        auto& slot = isPan ? safe->multiPan_[static_cast<size_t>(part0to15)]
+                           : safe->multiVol_[static_cast<size_t>(part0to15)];
+        slot = raw;
+        safe->proc_.uiSendSysExParam(params::SysExPage::PageA, static_cast<uint8_t>(part0to15),
+                                     isPan ? 10 : 7, static_cast<uint8_t>(raw));
+        safe->repaint();
+    }), true);
+}
+
+void VirusADeepDrawer::showMultiCellContextMenu(const Cell& cell) {
+    if (cell.multiPart < 0 || cell.multiPart >= 16)
+        return;
+    std::vector<int> values;
+    auto menu = buildMultiCellContextMenu(cell.multiPart, cell.isPan, values);
+    const auto screenArea = localAreaToGlobal(cell.bounds.toNearestInt());
+    const int part = cell.multiPart;
+    const bool isPan = cell.isPan;
+    menu.showMenuAsync(
+        juce::PopupMenu::Options().withTargetScreenArea(screenArea).withDeletionCheck(*this),
+        [part, isPan, vals = std::move(values),
+         safe = juce::Component::SafePointer<VirusADeepDrawer>(this)](int sel) {
+            if (safe == nullptr || sel == 0)
+                return;
+            (void)safe->applyMultiCellContextMenuResult(part, isPan, sel, vals);
+        });
+}
+
+void VirusADeepDrawer::mouseMove(const juce::MouseEvent& e) {
+    const int idx = hitTestCell(e.position);
+    if (idx == hoverCell_)
+        return;
+    hoverCell_ = idx;
+    if (idx < 0 || idx >= static_cast<int>(cells_.size())) {
+        setTooltip({});
+        repaint();
+        return;
+    }
+    const auto& cell = cells_[static_cast<size_t>(idx)];
+    if (cell.multiPart >= 0) {
+        const int raw = cell.isPan ? multiPan_[static_cast<size_t>(cell.multiPart)]
+                                   : multiVol_[static_cast<size_t>(cell.multiPart)];
+        const int signedPan = raw - 64;
+        const juce::String vTxt = cell.isPan
+            ? (signedPan == 0 ? juce::String("+0")
+                              : (signedPan > 0 ? ("+" + juce::String(signedPan)) : juce::String(signedPan)))
+            : juce::String(raw);
+        setTooltip("Multi Part " + juce::String(cell.multiPart + 1)
+                   + (cell.isPan ? " Panorama: " : " Volume: ") + vTxt
+                   + " (right-click or Alt-click for Value menu)");
+        repaint();
+        return;
+    }
+    if (cell.def != nullptr) {
+        const int v = juce::roundToInt(proc_.midiCc().valueFor(cell.def->id));
+        juce::String tip = juce::String(cell.def->name) + ": " + formatParamValue(*cell.def, v);
+        const int cc = proc_.midiCc().assignment(cell.def->id);
+        if (cc >= 0)
+            tip += " [CC " + juce::String(cc) + "]";
+        setTooltip(tip);
+    }
+    repaint();
+}
+
+void VirusADeepDrawer::mouseExit(const juce::MouseEvent&) {
+    if (hoverCell_ >= 0) {
+        hoverCell_ = -1;
+        setTooltip({});
+        repaint();
+    }
+}
+
 void VirusADeepDrawer::mouseDown(const juce::MouseEvent& e) {
     endActiveDrag();
     menuSuppressed_ = false;
@@ -265,6 +482,10 @@ void VirusADeepDrawer::mouseDown(const juce::MouseEvent& e) {
     const auto& cell = cells_[static_cast<size_t>(idx)];
     if (isParamMenuTrigger(e)) {
         menuSuppressed_ = true;
+        if (cell.multiPart >= 0) {
+            showMultiCellContextMenu(cell);
+            return;
+        }
         if (cell.def != nullptr) {
             showParamContextMenu(proc_, look_, *this,
                                  localAreaToGlobal(cell.bounds.toNearestInt()), cell.def->id);
@@ -315,7 +536,9 @@ void VirusADeepDrawer::mouseDrag(const juce::MouseEvent& e) {
     repaint();
 }
 
-void VirusADeepDrawer::mouseUp(const juce::MouseEvent&) {
+void VirusADeepDrawer::mouseUp(const juce::MouseEvent& e) {
+    if (e.mods.isRightButtonDown() && !e.mods.isLeftButtonDown())
+        return;
     const bool hadDrag = (dragCell_ >= 0);
     endActiveDrag();
     menuSuppressed_ = false;
@@ -343,8 +566,41 @@ void VirusADeepDrawer::mouseDoubleClick(const juce::MouseEvent& e) {
     if (cell.def == nullptr)
         return;
     if (auto* p = proc_.apvts().getParameter(cell.def->id)) {
+        proc_.midiCc().clearOverride(cell.def->id);
         proc_.uiBeginParamGesture(cell.def->id);
         proc_.uiSetParamNormalized(cell.def->id, p->getDefaultValue());
+        proc_.uiEndParamGesture(cell.def->id);
+        repaint();
+    }
+}
+
+void VirusADeepDrawer::mouseWheelMove(const juce::MouseEvent& e, const juce::MouseWheelDetails& wheel) {
+    if (!scrollWheelEnabled_ || std::abs(wheel.deltaY) < 1e-5f || dragCell_ >= 0)
+        return;
+    const int idx = hitTestCell(e.position);
+    if (idx < 0 || idx >= static_cast<int>(cells_.size()))
+        return;
+    const auto& cell = cells_[static_cast<size_t>(idx)];
+    const int step = (wheel.deltaY > 0.0f ? 1 : -1) * (e.mods.isShiftDown() ? 1 : 4);
+    if (cell.multiPart >= 0) {
+        auto& slot = cell.isPan ? multiPan_[static_cast<size_t>(cell.multiPart)]
+                                : multiVol_[static_cast<size_t>(cell.multiPart)];
+        const int next = std::clamp(slot + step, 0, 127);
+        if (next == slot)
+            return;
+        slot = next;
+        proc_.uiSendSysExParam(params::SysExPage::PageA, static_cast<uint8_t>(cell.multiPart),
+                               cell.isPan ? 10 : 7, static_cast<uint8_t>(next));
+        repaint();
+        return;
+    }
+    if (cell.def == nullptr)
+        return;
+    if (auto* p = proc_.apvts().getParameter(cell.def->id)) {
+        const float fStep = (wheel.deltaY > 0.0f ? 1.0f : -1.0f) * (e.mods.isShiftDown() ? (1.0f / 127.0f) : 0.04f);
+        const float cur = std::clamp(p->convertTo0to1(proc_.midiCc().valueFor(cell.def->id)), 0.0f, 1.0f);
+        proc_.uiBeginParamGesture(cell.def->id);
+        proc_.uiSetParamNormalized(cell.def->id, std::clamp(cur + fStep, 0.0f, 1.0f));
         proc_.uiEndParamGesture(cell.def->id);
         repaint();
     }

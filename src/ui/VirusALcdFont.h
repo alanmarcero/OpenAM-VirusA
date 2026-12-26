@@ -110,8 +110,8 @@ inline constexpr uint8_t kHd44780Font[96][8] = {
 inline uint8_t hd44780GlyphRow(uint8_t ch, int row, const uint8_t* cgram64) noexcept {
     if (row < 0 || row >= 8)
         return 0;
-    if (ch < 8 && cgram64 != nullptr)
-        return cgram64[static_cast<size_t>(ch) * 8u + static_cast<size_t>(row)] & 0x1Fu;
+    if (ch < 0x10u && cgram64 != nullptr)
+        return cgram64[static_cast<size_t>(ch & 7u) * 8u + static_cast<size_t>(row)] & 0x1Fu;
     if (ch >= 0x20 && ch <= 0x7F)
         return kHd44780Font[ch - 0x20][row];
     if (ch == 0xDF && row <= 2) {

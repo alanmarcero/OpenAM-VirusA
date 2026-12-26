@@ -53,9 +53,29 @@ void buildParamContextMenu(MidiCcMapping& midiCc, VirusALook& look,
     outMenu.addSubMenu("Value", valSub);
 }
 
+bool applyParamContextMenuResult(OpenVirusAProcessor& proc,
+                                 const juce::String& paramId,
+                                 const juce::String& secondaryId,
+                                 int sel,
+                                 const std::vector<float>& values) {
+    if (sel == 0)
+        return false;
+    if (proc.midiCc().applyLockMenuItem(paramId, sel, 1))
+        return true;
+    if (proc.midiCc().applyMenuItem(paramId, sel, 10000))
+        return true;
+    if (!proc.midiCc().applyValueMenuItem(paramId, sel, values, 20000))
+        return false;
+    if (secondaryId.isNotEmpty())
+        (void)proc.midiCc().applyValueMenuItem(secondaryId, sel, values, 20000);
+    proc.pushUndoSnapshot(paramId);
+    return true;
+}
+
 void showParamContextMenu(OpenVirusAProcessor& proc, VirusALook& look,
                           juce::Component& anchor, juce::Rectangle<int> screenArea,
-                          const juce::String& paramId) {
+                          const juce::String& paramId,
+                          const juce::String& secondaryId) {
     if (paramId.isEmpty())
         return;
     juce::PopupMenu menu;
@@ -68,13 +88,10 @@ void showParamContextMenu(OpenVirusAProcessor& proc, VirusALook& look,
                     .withPreferredPopupDirection(juce::PopupMenu::Options::PopupDirection::downwards);
 
     auto safe = juce::Component::SafePointer<juce::Component>(&anchor);
-    menu.showMenuAsync(opts, [&proc, paramId, values = std::move(vals), safe](int sel) {
+    menu.showMenuAsync(opts, [&proc, paramId, secondaryId, values = std::move(vals), safe](int sel) {
         if (safe == nullptr || sel == 0)
             return;
-        if (proc.midiCc().applyLockMenuItem(paramId, sel, 1))
-            return;
-        if (!proc.midiCc().applyMenuItem(paramId, sel, 10000))
-            proc.midiCc().applyValueMenuItem(paramId, sel, values, 20000);
+        (void)applyParamContextMenuResult(proc, paramId, secondaryId, sel, values);
     });
 }
 
@@ -1081,9 +1098,11 @@ void VirusAPanel::mouseMove(const juce::MouseEvent& e) {
     const bool nd = demoHitRect_.contains(pt);
     const bool nuo = unisonOnBtnRect_.contains(pt);
     const bool num = unisonModelBtnRect_.contains(pt);
+    const bool nlcd = (nk < 0 && nuk < 0 && ns < 0) && lcdBezelRect_.contains(pt);
     const int nn = VirusALook::hitTestKeybed(keybedRect_, pt);
     if (nk != hoverKnob_ || nuk != hoverUnisonKnob_ || ns != hoverSwitch_ || np != hoverPitch_ ||
-        nm != hoverMod_ || nd != hoverDemo_ || nuo != hoverUnisonOn_ || num != hoverUnisonModel_ || nn != hoverNote_) {
+        nm != hoverMod_ || nd != hoverDemo_ || nuo != hoverUnisonOn_ || num != hoverUnisonModel_ ||
+        nlcd != hoverLcd_ || nn != hoverNote_) {
         hoverKnob_ = nk;
         hoverUnisonKnob_ = nuk;
         hoverSwitch_ = ns;
@@ -1092,6 +1111,7 @@ void VirusAPanel::mouseMove(const juce::MouseEvent& e) {
         hoverDemo_ = nd;
         hoverUnisonOn_ = nuo;
         hoverUnisonModel_ = num;
+        hoverLcd_ = nlcd;
         hoverNote_ = nn;
         repaint();
     }
@@ -1099,7 +1119,7 @@ void VirusAPanel::mouseMove(const juce::MouseEvent& e) {
 
 void VirusAPanel::mouseExit(const juce::MouseEvent&) {
     if (hoverKnob_ >= 0 || hoverUnisonKnob_ >= 0 || hoverSwitch_ >= 0 || hoverPitch_ || hoverMod_ ||
-        hoverDemo_ || hoverUnisonOn_ || hoverUnisonModel_ || hoverNote_ >= 0) {
+        hoverDemo_ || hoverUnisonOn_ || hoverUnisonModel_ || hoverLcd_ || hoverNote_ >= 0) {
         hoverKnob_ = -1;
         hoverUnisonKnob_ = -1;
         hoverSwitch_ = -1;
@@ -1108,6 +1128,7 @@ void VirusAPanel::mouseExit(const juce::MouseEvent&) {
         hoverDemo_ = false;
         hoverUnisonOn_ = false;
         hoverUnisonModel_ = false;
+        hoverLcd_ = false;
         hoverNote_ = -1;
         repaint();
     }
@@ -1129,7 +1150,8 @@ void VirusAPanel::mouseDown(const juce::MouseEvent& e) {
             lastPopupParamId_ = primaryId;
             if (!suppressNativePopup_) {
                 const auto area = juce::Rectangle<float>(kl.diameter, kl.diameter).withCentre({ kl.cx, kl.cy });
-                showParamContextMenu(proc_, look_, *this, logicalToScreen(area), primaryId);
+                showParamContextMenu(proc_, look_, *this, logicalToScreen(area), primaryId,
+                                     secondaryId != nullptr ? juce::String(secondaryId) : juce::String{});
             }
             return;
         }
@@ -1309,7 +1331,9 @@ void VirusAPanel::mouseDrag(const juce::MouseEvent& e) {
     }
 }
 
-void VirusAPanel::mouseUp(const juce::MouseEvent&) {
+void VirusAPanel::mouseUp(const juce::MouseEvent& e) {
+    if (e.mods.isRightButtonDown() && !e.mods.isLeftButtonDown())
+        return;
     const bool hadDrag = (dragKind_ != DragKind::None);
     if (dragKind_ == DragKind::Knob || dragKind_ == DragKind::UnisonKnob)
         endActiveKnobDrag();
@@ -1351,6 +1375,9 @@ void VirusAPanel::mouseDoubleClick(const juce::MouseEvent& e) {
         const float defNorm = (pPrimary != nullptr)
             ? pPrimary->getDefaultValue()
             : (static_cast<float>(params::kPanelKnobs[static_cast<size_t>(kIdx)].defaultVal) / 127.0f);
+        proc_.midiCc().clearOverride(primaryId);
+        if (secondaryId != nullptr)
+            proc_.midiCc().clearOverride(secondaryId);
         proc_.uiBeginParamGesture(primaryId);
         if (secondaryId != nullptr)
             proc_.uiBeginParamGesture(secondaryId);
@@ -1365,6 +1392,7 @@ void VirusAPanel::mouseDoubleClick(const juce::MouseEvent& e) {
         endActiveKnobDrag();
         const char* paramId = unisonKnobParamId(uIdx);
         if (auto* p = proc_.apvts().getParameter(paramId)) {
+            proc_.midiCc().clearOverride(paramId);
             proc_.uiBeginParamGesture(paramId);
             proc_.uiSetParamNormalized(paramId, p->getDefaultValue());
             proc_.uiEndParamGesture(paramId);
@@ -1541,21 +1569,46 @@ juce::String VirusAPanel::getTooltip() {
             juce::String title = p->getName(64);
             if (secondaryId != nullptr)
                 title += " (F1+F2)";
-            return title + ": " + p->getText(effNorm, 32);
+            juce::String tip = title + ": " + p->getText(effNorm, 32);
+            const int cc = proc_.midiCc().assignment(primaryId);
+            if (cc >= 0)
+                tip += " [CC " + juce::String(cc) + "]";
+            return tip;
         }
         return params::kPanelKnobs[static_cast<size_t>(hoverKnob_)].name;
     }
     if (hoverSwitch_ >= 0 && hoverSwitch_ < static_cast<int>(switches_.size())) {
         const auto& sw = switches_[static_cast<size_t>(hoverSwitch_)];
-        if (sw.hwSwitch == hw::kSwTransposeDown) return "Transpose Down";
-        if (sw.hwSwitch == hw::kSwTransposeUp) return "Transpose Up";
-        if (sw.hwSwitch == hw::kSwParamPrev) return "Parameter Previous";
-        if (sw.hwSwitch == hw::kSwParamNext) return "Parameter Next";
-        if (sw.hwSwitch == hw::kSwValueDown) return "Value Down";
-        if (sw.hwSwitch == hw::kSwValueUp) return "Value Up";
-        if (sw.hwSwitch == hw::kSwFilt1Select) return "Filter 1 Select";
-        if (sw.hwSwitch == hw::kSwFilt2Select) return "Filter 2 Select";
-        if (sw.hwSwitch == hw::kSwSaturation) return "Saturation";
+        switch (sw.hwSwitch) {
+            case hw::kSwTransposeDown: return "Transpose Down (-1 Octave)";
+            case hw::kSwTransposeUp:   return "Transpose Up (+1 Octave)";
+            case hw::kSwLfo1Shape:     return "LFO 1 Shape";
+            case hw::kSwLfo1KeyFollow: return "LFO 1 Key Follow";
+            case hw::kSwLfo1EnvMode:   return "LFO 1 Envelope Mode";
+            case hw::kSwLfo1Amount:    return "LFO 1 Amount Target";
+            case hw::kSwLfo2Shape:     return "LFO 2 Shape";
+            case hw::kSwLfo2KeyTrig:   return "LFO 2 Key Trigger";
+            case hw::kSwLfo2EnvMode:   return "LFO 2 Envelope Mode";
+            case hw::kSwLfo2Amount:    return "LFO 2 Amount Target";
+            case hw::kSwSync:          return "Oscillator 1->2 Hard Sync";
+            case hw::kSwFiltEnvMod:    return "Osc 2 Filter Envelope Pitch/FM Mod";
+            case hw::kSwStore:         return "Store Patch";
+            case hw::kSwCtrl:          return "Ctrl / Global Menu";
+            case hw::kSwEdit:          return "Edit / Multi Menu";
+            case hw::kSwMulti:         return "Multi Mode";
+            case hw::kSwSingle:        return "Single Mode";
+            case hw::kSwParamPrev:     return "Parameter Previous (<)";
+            case hw::kSwParamNext:     return "Parameter Next (>)";
+            case hw::kSwValueDown:     return "Value Decrease (-)";
+            case hw::kSwValueUp:       return "Value Increase (+)";
+            case hw::kSwSaturation:    return "Filter Saturation";
+            case hw::kSwFilt1Mode:     return "Filter 1 Mode (LP / HP / BP / BS)";
+            case hw::kSwFilt2Mode:     return "Filter 2 Mode (LP / HP / BP / BS)";
+            case hw::kSwFiltRouting:   return "Filter Routing (SER 4 / SER 6 / PAR 4 / SPLIT)";
+            case hw::kSwFilt1Select:   return "Filter 1 Select";
+            case hw::kSwFilt2Select:   return "Filter 2 Select";
+            default: break;
+        }
         juce::String label(sw.labelLine1);
         if (sw.labelLine2[0] != '\0')
             label << " " << sw.labelLine2;
@@ -1564,18 +1617,47 @@ juce::String VirusAPanel::getTooltip() {
     if (hoverPitch_)
         return "Pitch Wheel (drag; double-click to center)";
     if (hoverMod_)
-        return "Mod Wheel (drag or scroll; double-click to reset)";
+        return "Mod Wheel [CC 1] (drag or scroll; double-click to reset)";
     if (hoverDemo_)
         return "Play built-in OS 2.80 Demo Song";
-    if (hoverUnisonOn_)
-        return "Toggle Zero-Allocation Analog Unison Ensemble (right-click for Lock / CC)";
-    if (hoverUnisonModel_)
-        return "Unison Circuit Model (left-click cycle, right-click Body Anchor & Vintage Drift menu)";
+    if (hoverLcd_) {
+        const auto& s = hasOverride_ ? overrideSnap_ : snap_;
+        return "2x16 Backlit LCD Display: "
+               + juce::String::fromUTF8(s.lcdLine0, 16).trim()
+               + " | " + juce::String::fromUTF8(s.lcdLine1, 16).trim();
+    }
+    if (hoverUnisonOn_) {
+        const bool uniOn = proc_.midiCc().valueFor("openam_unison_on") > 0.5f;
+        juce::String tip = juce::String("Analog Unison Ensemble: ") + (uniOn ? "On" : "Off");
+        const int cc = proc_.midiCc().assignment("openam_unison_on");
+        if (cc >= 0)
+            tip += " [CC " + juce::String(cc) + "]";
+        return tip + " (right-click for Lock / CC / Value menu)";
+    }
+    if (hoverUnisonModel_) {
+        static constexpr const char* kModels[3] = {
+            "Classic Digital Stack",
+            "Analog Ensemble (60% Calibrated)",
+            "Analog Ensemble (100% Full Drift)"
+        };
+        const int mIdx = std::clamp(juce::roundToInt(proc_.midiCc().valueFor("openam_unison_model")), 0, 2);
+        juce::String tip = juce::String("Unison Model: ") + kModels[mIdx]
+            + " (models: Classic Digital Stack / Analog 60% / Analog Full; "
+              "right-click for Body Anchor, Vintage Drift & Lock / CC / Value menu)";
+        const int cc = proc_.midiCc().assignment("openam_unison_model");
+        if (cc >= 0)
+            tip += " [CC " + juce::String(cc) + "]";
+        return tip;
+    }
     if (hoverUnisonKnob_ >= 0 && hoverUnisonKnob_ < 3) {
         const char* id = unisonKnobParamId(hoverUnisonKnob_);
         if (auto* p = proc_.apvts().getParameter(id)) {
             const float eff = paramNormalizedEffective(id, p->getValue());
-            return p->getName(64) + ": " + p->getText(eff, 32);
+            juce::String tip = p->getName(64) + ": " + p->getText(eff, 32);
+            const int cc = proc_.midiCc().assignment(id);
+            if (cc >= 0)
+                tip += " [CC " + juce::String(cc) + "]";
+            return tip;
         }
     }
     return {};

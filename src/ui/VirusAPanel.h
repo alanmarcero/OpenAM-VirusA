@@ -16,6 +16,8 @@ inline bool isParamMenuTrigger(const juce::MouseEvent& e) noexcept {
 }
 
 inline bool isTextEditorFocused() noexcept {
+    if (juce::Component::getCurrentlyModalComponent() != nullptr)
+        return true;
     return dynamic_cast<juce::TextEditor*>(juce::Component::getCurrentlyFocusedComponent()) != nullptr;
 }
 
@@ -39,9 +41,16 @@ void buildParamContextMenu(MidiCcMapping& midiCc, VirusALook& look,
                            juce::PopupMenu& outMenu,
                            std::vector<float>& outValues);
 
+bool applyParamContextMenuResult(OpenVirusAProcessor& proc,
+                                 const juce::String& paramId,
+                                 const juce::String& secondaryId,
+                                 int sel,
+                                 const std::vector<float>& values);
+
 void showParamContextMenu(OpenVirusAProcessor& proc, VirusALook& look,
                           juce::Component& anchor, juce::Rectangle<int> screenArea,
-                          const juce::String& paramId);
+                          const juce::String& paramId,
+                          const juce::String& secondaryId = {});
 
 class VirusAPanel final : public juce::Component,
                           public juce::TooltipClient {
@@ -224,6 +233,7 @@ private:
     bool hoverDemo_ = false;
     bool hoverUnisonOn_ = false;
     bool hoverUnisonModel_ = false;
+    bool hoverLcd_ = false;
 
     std::array<bool, 25> qwertyHeld_{};
     std::array<bool, 27> localSwitchDown_{};

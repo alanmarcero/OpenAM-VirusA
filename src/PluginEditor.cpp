@@ -193,6 +193,7 @@ OpenVirusAEditor::~OpenVirusAEditor() {
 void OpenVirusAEditor::applyUiPreferences(const suite::ExtendedSettings& settings) {
     panel_.setQwertyEnabled(settings.qwertyCaptureEnabled);
     panel_.setScrollWheelEnabled(settings.scrollWheelEnabled);
+    deepDrawer_.setScrollWheelEnabled(settings.scrollWheelEnabled);
     prevBtn_.scrollWheelEnabled = settings.scrollWheelEnabled;
     nextBtn_.scrollWheelEnabled = settings.scrollWheelEnabled;
     patchPill_.scrollWheelEnabled = settings.scrollWheelEnabled;
@@ -268,6 +269,8 @@ void OpenVirusAEditor::configureTopBar() {
     styleBarButton(nextBtn_, ">", "Next patch");
     prevBtn_.setTitle("Previous Patch");
     nextBtn_.setTitle("Next Patch");
+    prevBtn_.setRepeatSpeed(320, 80);
+    nextBtn_.setRepeatSpeed(320, 80);
     prevBtn_.onClick = [this]() { stepProgram(-1); };
     nextBtn_.onClick = [this]() { stepProgram(1); };
     prevBtn_.onWheel = [this](int d) { stepProgram(-d); };
@@ -510,6 +513,9 @@ void OpenVirusAEditor::updateTopBarState() {
         for (size_t i = 0; i < bankBtns_.size(); ++i)
             styleBarButton(bankBtns_[i], bankBtns_[i].getButtonText(), bankBtns_[i].getTooltip(),
                            static_cast<int>(i) == bank);
+        saveSyxBtn_.setTooltip(bank == 4
+            ? "Export active Single edit buffer as 267-byte .syx"
+            : "Export current Single patch as 267-byte .syx");
         lastBankUi_ = bank;
     }
     const bool nameChanged = (lastSnap_.booted != lastBootedUi_) ||
@@ -577,25 +583,12 @@ void OpenVirusAEditor::stopAutoAudition() {
 }
 
 void OpenVirusAEditor::timerCallback() {
-    if (!hasActiveOverlayOrModal())
+    if (!hasActiveOverlayOrModal()) {
         panel_.pollLiveQwerty();
-
-    // Hold-to-repeat support for < and > patch steppers.
-    const int heldDir = prevBtn_.isDown() ? -1 : (nextBtn_.isDown() ? 1 : 0);
-    if (heldDir != 0) {
-        if (heldDir == repeatDir_) {
-            ++repeatTicks_;
-            if (repeatTicks_ > 12 && (repeatTicks_ % 3) == 0)
-                stepProgram(heldDir);
-        }
-        if (heldDir != repeatDir_) {
-            repeatDir_ = heldDir;
-            repeatTicks_ = 0;
-        }
     }
-    if (heldDir == 0) {
-        repeatDir_ = 0;
-        repeatTicks_ = 0;
+    if (hasActiveOverlayOrModal()) {
+        panel_.syncQwertyKeys([](int code) { return juce::KeyPress::isKeyCurrentlyDown(code); },
+                              juce::ModifierKeys(juce::ModifierKeys::commandModifier));
     }
 
     const auto snap = proc_.getUiSnapshot();
@@ -613,8 +606,11 @@ void OpenVirusAEditor::timerCallback() {
     const bool ccChanged = (ccRev != lastMidiCcRev_);
     if (ccChanged)
         lastMidiCcRev_ = ccRev;
+    const bool multiPartsChanged = (lastSnap_.hasMultiParts != snap.hasMultiParts) ||
+                                   (std::memcmp(lastSnap_.multiPartVol, snap.multiPartVol, sizeof(snap.multiPartVol)) != 0) ||
+                                   (std::memcmp(lastSnap_.multiPartPan, snap.multiPartPan, sizeof(snap.multiPartPan)) != 0);
     const bool editChanged = (drawerMode_ == 1) &&
-                             (ccChanged ||
+                             (ccChanged || multiPartsChanged ||
                               std::memcmp(lastSnap_.editBuffer, snap.editBuffer, sizeof(snap.editBuffer)) != 0 ||
                               std::memcmp(lastSnap_.globalBuffer, snap.globalBuffer, sizeof(snap.globalBuffer)) != 0 ||
                               lastSnap_.multiPart0OutSel != snap.multiPart0OutSel);
@@ -643,6 +639,23 @@ void OpenVirusAEditor::stepProgram(int delta) {
     proc_.uiSelectBankProgram(bank, prog);
 }
 
+void OpenVirusAEditor::mouseMove(const juce::MouseEvent& e) {
+    const bool overMeter = !meterRect_.isEmpty() && meterRect_.contains(e.getPosition());
+    if (overMeter == hoverMeter_)
+        return;
+    hoverMeter_ = overMeter;
+    setTooltip(hoverMeter_
+                   ? (lastSnap_.clipped ? "Main Stereo Output Meter (CLIPPED)" : "Main Stereo Output Meter")
+                   : juce::String{});
+}
+
+void OpenVirusAEditor::mouseExit(const juce::MouseEvent&) {
+    if (!hoverMeter_)
+        return;
+    hoverMeter_ = false;
+    setTooltip({});
+}
+
 void OpenVirusAEditor::focusLost(FocusChangeType) {
     if (!hasKeyboardFocus(true))
         panel_.releaseAllPerformanceInputs();
@@ -654,12 +667,14 @@ bool OpenVirusAEditor::keyPressed(const juce::KeyPress& key) {
             return false;
         if (browserOverlay_ != nullptr && browserOverlay_->isVisible()) {
             stopAutoAudition();
+            panel_.releaseAllPerformanceInputs();
             browserOverlay_->setVisible(false);
             if (isShowing())
                 grabKeyboardFocus();
             return true;
         }
         if (settingsOverlay_ != nullptr && settingsOverlay_->isVisible()) {
+            panel_.releaseAllPerformanceInputs();
             settingsOverlay_->setVisible(false);
             if (isShowing())
                 grabKeyboardFocus();
@@ -719,6 +734,7 @@ void OpenVirusAEditor::togglePatchBrowser() {
         settingsOverlay_->setVisible(false);
     if (browserOverlay_ != nullptr && browserOverlay_->isVisible()) {
         stopAutoAudition();
+        panel_.releaseAllPerformanceInputs();
         browserOverlay_->setVisible(false);
         if (isShowing())
             grabKeyboardFocus();
@@ -752,6 +768,7 @@ void OpenVirusAEditor::togglePatchBrowser() {
     cb.onRescan = [this]() { proc_.rebuildPatchManagerBanks(); };
     cb.onClose = [this]() {
         stopAutoAudition();
+        panel_.releaseAllPerformanceInputs();
         if (browserOverlay_ != nullptr)
             browserOverlay_->setVisible(false);
         if (isShowing())

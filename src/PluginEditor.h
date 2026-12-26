@@ -14,6 +14,7 @@
 #include <memory>
 
 class OpenVirusAEditor final : public juce::AudioProcessorEditor,
+                               public juce::SettableTooltipClient,
                                public juce::FileDragAndDropTarget,
                                private juce::Timer {
 public:
@@ -23,6 +24,8 @@ public:
     void paint(juce::Graphics& g) override;
     void paintOverChildren(juce::Graphics& g) override;
     void resized() override;
+    void mouseMove(const juce::MouseEvent& e) override;
+    void mouseExit(const juce::MouseEvent& e) override;
     bool keyPressed(const juce::KeyPress& key) override;
     void focusLost(FocusChangeType cause) override;
 
@@ -48,7 +51,31 @@ private:
     class TopBarButton final : public juce::TextButton {
     public:
         bool scrollWheelEnabled = true;
-        std::function<void()> onRepeatStep;
+        void mouseDown(const juce::MouseEvent& e) override {
+            menuGesture_ = e.mods.isPopupMenu() || e.mods.isAltDown();
+            if (menuGesture_) {
+                setState(juce::Button::buttonNormal);
+                return;
+            }
+            juce::TextButton::mouseDown(e);
+        }
+        void mouseDrag(const juce::MouseEvent& e) override {
+            if (menuGesture_ || e.mods.isPopupMenu() || e.mods.isAltDown()) {
+                menuGesture_ = true;
+                setState(juce::Button::buttonNormal);
+                return;
+            }
+            juce::TextButton::mouseDrag(e);
+        }
+        void mouseUp(const juce::MouseEvent& e) override {
+            const bool suppress = menuGesture_ || e.mods.isPopupMenu() || e.mods.isAltDown();
+            menuGesture_ = false;
+            if (suppress) {
+                setState(juce::Button::buttonNormal);
+                return;
+            }
+            juce::TextButton::mouseUp(e);
+        }
         void mouseWheelMove(const juce::MouseEvent& e, const juce::MouseWheelDetails& w) override {
             if (scrollWheelEnabled && onWheel && std::abs(w.deltaY) > 1e-4f) {
                 onWheel(w.deltaY > 0.0f ? 1 : -1);
@@ -57,6 +84,8 @@ private:
             juce::TextButton::mouseWheelMove(e, w);
         }
         std::function<void(int)> onWheel;
+    private:
+        bool menuGesture_ = false;
     };
 
     void timerCallback() override;
@@ -89,21 +118,21 @@ private:
     std::unique_ptr<juce::FileChooser> activeChooser_;
     std::unique_ptr<juce::TooltipWindow> tooltipWindow_;
 
-    std::array<juce::TextButton, 5> bankBtns_;
+    std::array<suite::NoMenuClick<juce::TextButton>, 5> bankBtns_;
     TopBarButton prevBtn_;
     TopBarButton nextBtn_;
     TopBarButton patchPill_;
-    juce::TextButton loadRomBtn_;
-    juce::TextButton importSyxBtn_;
-    juce::TextButton saveSyxBtn_;
-    juce::TextButton demoBtn_;
-    juce::TextButton abBtn_;
-    juce::TextButton undoBtn_;
-    juce::TextButton redoBtn_;
-    juce::TextButton deepBtn_;
-    juce::TextButton siliconBtn_;
-    juce::TextButton settingsBtn_;
-    juce::TextButton panicBtn_;
+    suite::NoMenuClick<juce::TextButton> loadRomBtn_;
+    suite::NoMenuClick<juce::TextButton> importSyxBtn_;
+    suite::NoMenuClick<juce::TextButton> saveSyxBtn_;
+    suite::NoMenuClick<juce::TextButton> demoBtn_;
+    suite::NoMenuClick<juce::TextButton> abBtn_;
+    suite::NoMenuClick<juce::TextButton> undoBtn_;
+    suite::NoMenuClick<juce::TextButton> redoBtn_;
+    suite::NoMenuClick<juce::TextButton> deepBtn_;
+    suite::NoMenuClick<juce::TextButton> siliconBtn_;
+    suite::NoMenuClick<juce::TextButton> settingsBtn_;
+    suite::NoMenuClick<juce::TextButton> panicBtn_;
 
     juce::Rectangle<int> meterRect_;
     OpenVirusAProcessor::UiSnapshotPod lastSnap_{};
@@ -123,9 +152,8 @@ private:
     uint32_t lastMidiCcRev_ = 0xFFFFFFFFu;
     uint64_t auditionGen_ = 0;
     bool auditionNoteActive_ = false;
+    bool hoverMeter_ = false;
     bool suppressingSizeSave_ = false;
-    int repeatDir_ = 0;
-    int repeatTicks_ = 0;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(OpenVirusAEditor)
 };

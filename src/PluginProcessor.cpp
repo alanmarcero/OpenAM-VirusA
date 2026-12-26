@@ -394,10 +394,16 @@ juce::AudioProcessorValueTreeState::ParameterLayout OpenVirusAProcessor::createP
             .withStringFromValueFunction([d](int v, int) { return formatParamValue(d, v); })
             .withValueFromStringFunction([d](const juce::String& text) {
                 const auto typed = text.trim();
-                for (int v = d.minVal; v <= d.maxVal; ++v)
-                    if (formatParamValue(d, v).equalsIgnoreCase(typed))
+                const auto plusTyped = (typed.isNotEmpty() && typed[0] >= '0' && typed[0] <= '9')
+                    ? ("+" + typed)
+                    : juce::String{};
+                for (int v = d.minVal; v <= d.maxVal; ++v) {
+                    const auto shown = formatParamValue(d, v).trim();
+                    if (shown.equalsIgnoreCase(typed) ||
+                        (plusTyped.isNotEmpty() && shown.equalsIgnoreCase(plusTyped)))
                         return v;
-                return typed.getIntValue();
+                }
+                return std::clamp(typed.getIntValue(), static_cast<int>(d.minVal), static_cast<int>(d.maxVal));
             });
     };
 
@@ -411,7 +417,18 @@ juce::AudioProcessorValueTreeState::ParameterLayout OpenVirusAProcessor::createP
                 items.push_back(std::make_unique<juce::AudioParameterFloat>(
                     juce::ParameterID{ k.id, 1 }, k.name,
                     juce::NormalisableRange<float>(0.0f, 1.0f, 0.001f),
-                    static_cast<float>(k.defaultVal) / 127.0f));
+                    static_cast<float>(k.defaultVal) / 127.0f,
+                    juce::AudioParameterFloatAttributes()
+                        .withStringFromValueFunction([](float v, int) {
+                            return juce::String(juce::roundToInt(v * 100.0f)) + "%";
+                        })
+                        .withValueFromStringFunction([](const juce::String& s) {
+                            const auto t = s.trim();
+                            if (t.endsWithChar('%'))
+                                return std::clamp(t.dropLastCharacters(1).trim().getFloatValue() * 0.01f, 0.0f, 1.0f);
+                            const float f = t.getFloatValue();
+                            return std::clamp(f > 1.0f ? (f * 0.01f) : f, 0.0f, 1.0f);
+                        })));
                 continue;
             }
             items.push_back(std::make_unique<juce::AudioParameterInt>(
@@ -446,13 +463,20 @@ juce::AudioProcessorValueTreeState::ParameterLayout OpenVirusAProcessor::createP
     unisonGrp->addChild(std::make_unique<juce::AudioParameterFloat>(
         juce::ParameterID{ "openam_unison_detune", 1 }, "Unison Detune",
         juce::NormalisableRange<float>(0.0f, 50.0f, 0.1f), 14.0f,
-        juce::AudioParameterFloatAttributes().withStringFromValueFunction(
-            [](float v, int) { return juce::String(v, 1) + " ct"; })));
+        juce::AudioParameterFloatAttributes()
+            .withStringFromValueFunction([](float v, int) { return juce::String(v, 1) + " ct"; })
+            .withValueFromStringFunction([](const juce::String& s) {
+                return std::clamp(s.trim().upToFirstOccurrenceOf("ct", false, true).trim().getFloatValue(),
+                                  0.0f, 50.0f);
+            })));
     unisonGrp->addChild(std::make_unique<juce::AudioParameterFloat>(
         juce::ParameterID{ "openam_unison_spread", 1 }, "Unison Spread",
         juce::NormalisableRange<float>(0.0f, 100.0f, 0.1f), 75.0f,
-        juce::AudioParameterFloatAttributes().withStringFromValueFunction(
-            [](float v, int) { return juce::String(juce::roundToInt(v)) + "%"; })));
+        juce::AudioParameterFloatAttributes()
+            .withStringFromValueFunction([](float v, int) { return juce::String(juce::roundToInt(v)) + "%"; })
+            .withValueFromStringFunction([](const juce::String& s) {
+                return std::clamp(s.trim().trimCharactersAtEnd("%").trim().getFloatValue(), 0.0f, 100.0f);
+            })));
     unisonGrp->addChild(std::make_unique<juce::AudioParameterBool>(
         juce::ParameterID{ "openam_unison_body", 1 }, "Unison Body Anchor", true));
     unisonGrp->addChild(std::make_unique<juce::AudioParameterBool>(
@@ -1691,6 +1715,33 @@ void OpenVirusAProcessor::publishSnapshotLocked() {
     } else {
         std::memset(dst.multiName, ' ', 10);
         dst.multiName[10] = '\0';
+    }
+
+    if (board_.sysRam.size() >= 0x1200u && (board_.sysRam[0x0200u] & 0x80u) == 0u) {
+        dst.hasMultiParts = true;
+        for (size_t p = 0; p < 16u; ++p) {
+            dst.multiPartVol[p] = board_.sysRam[0x0200u + p * 0x100u + 7u] & 0x7Fu;
+            dst.multiPartPan[p] = board_.sysRam[0x0200u + p * 0x100u + 10u] & 0x7Fu;
+        }
+    } else if (board_.nvram.size() >= 0x20000u) {
+        dst.hasMultiParts = true;
+        const uint8_t* multi = board_.nvram.data() + 0x08000u + size_t(curProg) * 256u;
+        for (size_t p = 0; p < 16u; ++p) {
+            dst.multiPartVol[p] = multi[144u + p] & 0x7Fu;
+            const uint8_t pBank = multi[32u + p] & 0x03u;
+            const uint8_t pProg = multi[48u + p] & 0x7Fu;
+            uint8_t pan = 64u;
+            const size_t sOff = static_cast<size_t>(pProg) * 256u + 10u;
+            if (pBank < 2u) {
+                pan = board_.nvram[0x10000u + static_cast<size_t>(pBank) * 0x8000u + sOff] & 0x7Fu;
+            } else if (board_.rom.valid && board_.rom.flash.size() >= 0x40000u) {
+                const size_t romBase = (pBank == 2u) ? 0x30000u : 0x38000u;
+                pan = board_.rom.flash[romBase + sOff] & 0x7Fu;
+            }
+            dst.multiPartPan[p] = pan;
+        }
+    } else {
+        dst.hasMultiParts = false;
     }
     dst.heldNotesLo = heldLo_;
     dst.heldNotesHi = heldHi_;
