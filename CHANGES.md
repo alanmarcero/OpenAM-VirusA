@@ -1,5 +1,10 @@
 # OpenAM-VirusA changes
 
+## 1.0.6
+- Synchronized 16-part Multi Mix strip volume and pan controls with live emulated RAM so first drags never jump, added Multi strip context menus, and linked `F1+F2` Value menu edits.
+- Fixed HD44780 mirrored CGRAM character decoding and LCD contrast styling, added hold-to-repeat on `<` and `>`, and completed section-qualified panel, wheel, meter, and Single/Multi `.syx` tooltips.
+- Direct value entry parses formatted parameter text (with `+0` bipolar presets), async dialogs use `SafePointer`, and resetting to default clears active MIDI CC overrides.
+
 ## 1.0.5
 - Set JUCEApplicationBase::createInstance in OpenAMVirusAShot before GUI initialization for headless X11 menu verification.
 
