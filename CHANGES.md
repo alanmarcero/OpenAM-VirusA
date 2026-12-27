@@ -1,5 +1,10 @@
 # OpenAM-VirusA changes
 
+## 1.0.7
+- Raised polyphony to 24 voices by stacking two Virus A hardware boards (2x12 voices, enabled by default) with per-channel least-busy / round-robin Note On routing, exact `(channel, note)` Note Off ownership, Mono/Hold/Arp primary-board routing, full state/parameter/SysEx/MIDI mirroring, and automatic idle sleep on the secondary board for ~zero idle CPU overhead.
+- Excluded `python`, `python3*`, and `pythonw` helper processes from `LastSessionState` auto-persistence.
+- Hardened Windows CI to assert non-empty `Contents/x86_64-win/*.vst3` before `pluginval` and packaging, and enabled MSVC `/Zc:lambda` compatibility.
+
 ## 1.0.6
 - Synchronized 16-part Multi Mix strip volume and pan controls with live emulated RAM so first drags never jump, added Multi strip context menus, and linked `F1+F2` Value menu edits.
 - Fixed HD44780 mirrored CGRAM character decoding and LCD contrast styling, added hold-to-repeat on `<` and `>`, and completed section-qualified panel, wheel, meter, and Single/Multi `.syx` tooltips.

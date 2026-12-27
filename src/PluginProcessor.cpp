@@ -351,6 +351,33 @@ void setParamBit(uint64_t& lo, uint64_t& hi, uint8_t idx) noexcept {
         hi |= (1ULL << (idx - 64));
 }
 
+void clearParamBit(uint64_t& lo, uint64_t& hi, uint8_t idx) noexcept {
+    if (idx < 64) {
+        lo &= ~(1ULL << idx);
+        return;
+    }
+    if (idx < 128)
+        hi &= ~(1ULL << (idx - 64));
+}
+
+int popcount64(uint64_t x) noexcept {
+    int count = 0;
+    while (x != 0ULL) {
+        x &= (x - 1ULL);
+        ++count;
+    }
+    return count;
+}
+
+bool isVirusDumpRequestSysex(const uint8_t* data, size_t len) noexcept {
+    if (data == nullptr || len < 8u)
+        return false;
+    if (data[0] != 0xF0u || data[1] != 0x00u || data[2] != 0x20u ||
+        data[3] != 0x33u || data[4] != 0x01u || data[len - 1u] != 0xF7u)
+        return false;
+    return data[6] >= 0x30u && data[6] <= 0x36u;
+}
+
 bool isZeroDefaultParam(const KnobDef& k) noexcept {
     return k.page == SysExPage::None || k.paramIdx >= 128;
 }
@@ -497,6 +524,7 @@ OpenVirusAProcessor::OpenVirusAProcessor()
         a.store(false, std::memory_order_relaxed);
     for (auto& p : potRawAtomic_)
         p.store(128, std::memory_order_relaxed);
+    resetVoiceRoutingLocked();
 
     for (size_t i = 0; i < kNumKnobParams; ++i) {
         knobRawPtrs_[i] = apvts_.getRawParameterValue(kPanelKnobs[i].id);
@@ -552,6 +580,7 @@ OpenVirusAProcessor::OpenVirusAProcessor()
         {
             std::lock_guard<std::mutex> lk(boardMutex_);
             board_.setTurboMidi(extSettings_.rt.turboMidi);
+            board2_.setTurboMidi(extSettings_.rt.turboMidi);
             publishSnapshotLocked();
         }
         rebuildPatchManagerBanks();
@@ -585,6 +614,12 @@ void OpenVirusAProcessor::prepareToPlay(double sampleRate, int samplesPerBlock) 
         auxScratchR2_.assign(cap, 0.0f);
         auxScratchL3_.assign(cap, 0.0f);
         auxScratchR3_.assign(cap, 0.0f);
+        board2ScratchL1_.assign(cap, 0.0f);
+        board2ScratchR1_.assign(cap, 0.0f);
+        board2ScratchL2_.assign(cap, 0.0f);
+        board2ScratchR2_.assign(cap, 0.0f);
+        board2ScratchL3_.assign(cap, 0.0f);
+        board2ScratchR3_.assign(cap, 0.0f);
         midiOut_.clear();
         midiOut_.ensureSize(kMidiOutReserveBytes);
         deferredMidi_.ensureSize(4096);
@@ -601,6 +636,7 @@ void OpenVirusAProcessor::prepareToPlay(double sampleRate, int samplesPerBlock) 
         masterGainSmooth_.setCurrentAndTargetValue(currentMasterGain());
 
         board_.setHostSampleRate(hostSampleRate_);
+        board2_.setHostSampleRate(hostSampleRate_);
         boardLatencySamples_.store(board_.latencyHostSamples(), std::memory_order_relaxed);
         midiOutFramer_.reset();
         publishSnapshotLocked();
@@ -624,13 +660,25 @@ void OpenVirusAProcessor::reset() {
     auxDelayWasLookahead_ = false;
     postFx_.reset();
     masterGainSmooth_.setCurrentAndTargetValue(currentMasterGain());
+    const bool hadBoard2Activity = isBoard2AwakeLocked() ||
+                                   std::any_of(sustainDown_.begin(), sustainDown_.end(), [](bool s) { return s; });
     releaseTrackedNotesLocked(-1);
     for (uint8_t ch = 0; ch < 16; ++ch) {
         const uint8_t cc64[3]  = { static_cast<uint8_t>(0xB0 | ch), 64, 0 };
         const uint8_t cc123[3] = { static_cast<uint8_t>(0xB0 | ch), 123, 0 };
         board_.pushMidiMessage(cc64, 3);
         board_.pushMidiMessage(cc123, 3);
+        if (hadBoard2Activity) {
+            board2_.pushMidiMessage(cc64, 3);
+            board2_.pushMidiMessage(cc123, 3);
+        }
     }
+    board0TailSamples_ = 0;
+    board2TailSamples_ = 0;
+    board2ClockPlaying_ = false;
+    nextBoardCh_.fill(0);
+    if (hadBoard2Activity)
+        bumpBoard2SyncLocked(80);
     keyboardState.reset();
     midiOutFramer_.reset();
     midiOut_.clear();
@@ -726,11 +774,18 @@ void OpenVirusAProcessor::processBlockBypassed(juce::AudioBuffer<float>& buffer,
     if (!lk.owns_lock())
         return;
     deferredMidi_.clear();
+    const bool hadBoard2Activity = board2_.isBooted() &&
+                                   (countBoardLatchedVoicesLocked(1) > 0 || board2TailSamples_ > 0 ||
+                                    std::any_of(sustainDown_.begin(), sustainDown_.end(), [](bool s) { return s; }));
     for (uint8_t ch = 0; ch < 16; ++ch) {
         const uint8_t susOff[3] = { static_cast<uint8_t>(0xB0u | ch), 64u, 0u };
         board_.pushMidiMessage(susOff, 3);
+        if (hadBoard2Activity)
+            board2_.pushMidiMessage(susOff, 3);
     }
     releaseTrackedNotesLocked(-1);
+    if (hadBoard2Activity)
+        bumpBoard2SyncLocked(80);
     bypassReleased_ = true;
 }
 
@@ -765,7 +820,10 @@ void OpenVirusAProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::M
 
     const size_t minScratch = std::min({ monoScratchR_.size(), auxScratchL2_.size(),
                                          auxScratchR2_.size(), auxScratchL3_.size(),
-                                         auxScratchR3_.size() });
+                                         auxScratchR3_.size(),
+                                         board2ScratchL1_.size(), board2ScratchR1_.size(),
+                                         board2ScratchL2_.size(), board2ScratchR2_.size(),
+                                         board2ScratchL3_.size(), board2ScratchR3_.size() });
     if (minScratch == 0) {
         // Host called processBlock before prepareToPlay; avoid dereferencing empty scratch buffers.
         buffer.clear();
@@ -778,6 +836,7 @@ void OpenVirusAProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::M
     if (rt.turboMidi != lastTurboMidi_) {
         lastTurboMidi_ = rt.turboMidi;
         board_.setTurboMidi(rt.turboMidi);
+        board2_.setTurboMidi(rt.turboMidi);
     }
     flushPendingToastLocked();
 
@@ -807,79 +866,10 @@ void OpenVirusAProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::M
 
     // Push any queued 267-byte Single dump before UI commands so audition notes/edits follow the new patch.
     flushPendingEditLocked();
-    flushCommandsLocked();
+    flushCommandsLocked(rt);
 
-    for (const auto meta : midiMessages) {
-        const uint8_t* raw = meta.data;
-        const int len = meta.numBytes;
-        if (raw == nullptr || len <= 0)
-            continue;
-        const uint8_t stByte = raw[0];
-        const bool isChanMsg = (stByte >= 0x80u && stByte <= 0xEFu);
-        const int ch1 = isChanMsg ? (static_cast<int>(stByte & 0x0Fu) + 1) : 0;
-        if (rt.midiChannelFilter > 0 && ch1 > 0 && ch1 != rt.midiChannelFilter)
-            continue;
-        const uint8_t status = stByte & 0xF0u;
-        // OS 2.80 maps CC 6/38/98/99 directly to Page A (no NRPN), so only gate Virus SysEx param changes.
-        if (isVirusParamChangeSysex(raw, static_cast<size_t>(len))) {
-            if (!rt.nrpnEnabled)
-                continue;
-            if (raw[6] == static_cast<uint8_t>(SysExPage::PageC) && raw[8] == kPageCMultiPrgChgIdx)
-                resetMultiPcStateLocked();
-        }
-        if (rt.ignoreProgramChange && status == 0xC0u && len >= 2)
-            continue;
-        if (status == 0xB0u && len >= 3) {
-            const int cc = static_cast<int>(raw[1] & 0x7Fu);
-            const int val = static_cast<int>(raw[2] & 0x7Fu);
-            midiCc_.applyCc(cc, val);
-            if (cc == 121) {
-                applyMidiResetAllControllersLocked();
-                board_.pushMidiMessage(raw, static_cast<size_t>(len));
-                continue;
-            }
-            if (cc == 120 || cc == 123) {
-                applyChannelPanicLocked(static_cast<uint8_t>(stByte & 0x0Fu), cc);
-                continue;
-            }
-            if (cc == 1) {
-                modWheel_ = static_cast<float>(val) / 127.0f;
-                modWheelNow.store(modWheel_, std::memory_order_relaxed);
-            }
-            if (cc == 64 && rt.sustainInverted) {
-                const uint8_t inv[3] = { stByte, 64, static_cast<uint8_t>(127 - val) };
-                board_.pushMidiMessage(inv, 3);
-                continue;
-            }
-        }
-        if (status == 0x90u && len >= 3 && (raw[2] & 0x7Fu) > 0 && std::abs(rt.velocityCurve) > 1e-4f) {
-            const uint8_t shaped[3] = {
-                stByte, static_cast<uint8_t>(raw[1] & 0x7Fu),
-                static_cast<uint8_t>(suite::shapeVelocity127(raw[2] & 0x7Fu, rt.velocityCurve))
-            };
-            trackMidiEventLocked(shaped, 3);
-            board_.pushMidiMessage(shaped, 3);
-            continue;
-        }
-        if (status == 0xD0u && len >= 2 && std::abs(rt.aftertouchCurve) > 1e-4f) {
-            const uint8_t shaped[2] = {
-                stByte,
-                static_cast<uint8_t>(suite::shapeVelocity127(raw[1] & 0x7Fu, rt.aftertouchCurve))
-            };
-            board_.pushMidiMessage(shaped, 2);
-            continue;
-        }
-        if (status == 0xA0u && len >= 3 && std::abs(rt.aftertouchCurve) > 1e-4f) {
-            const uint8_t shaped[3] = {
-                stByte, static_cast<uint8_t>(raw[1] & 0x7Fu),
-                static_cast<uint8_t>(suite::shapeVelocity127(raw[2] & 0x7Fu, rt.aftertouchCurve))
-            };
-            board_.pushMidiMessage(shaped, 3);
-            continue;
-        }
-        trackMidiEventLocked(raw, len);
-        board_.pushMidiMessage(raw, static_cast<size_t>(len));
-    }
+    for (const auto meta : midiMessages)
+        dispatchMidiMessageLocked(meta.data, meta.numBytes, rt, true);
 
     syncApvtsToBoardLocked(numSamples);
     advanceButtonDwellLocked(numSamples);
@@ -954,6 +944,18 @@ void OpenVirusAProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::M
 
     const bool canRender = (totalCh > 0 && dst1L != nullptr && board_.isBooted());
     if (canRender) {
+        const bool board2Latched = (countBoardLatchedVoicesLocked(1) > 0);
+        const bool board2AudioActive = board2_.isBooted() && (board2Latched || board2TailSamples_ > 0);
+        const bool board2SyncActive = board2_.isBooted() &&
+                                      (board2_.mcu.pendingRxCount() > 0 || board2SyncSamples_ > 0);
+        const bool stepBoard2 = board2AudioActive || board2SyncActive;
+        if (stepBoard2)
+            board2SteppedBlocksAtomic_.fetch_add(1u, std::memory_order_relaxed);
+        if (!stepBoard2)
+            board2ClockPlaying_ = false;
+
+        float b0BlkPeak = 0.0f;
+        float b2BlkPeak = 0.0f;
         int offset = 0;
         while (offset < numSamples) {
             const int chunk = std::min(numSamples - offset, scratchCap);
@@ -967,6 +969,37 @@ void OpenVirusAProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::M
             const float* ciR = (srcInR != nullptr) ? (srcInR + offset) : nullptr;
 
             board_.renderHostBlock(c1L, c1R, c2L, c2R, c3L, c3R, ciL, ciR, chunk);
+            for (int i = 0; i < chunk; ++i) {
+                const float p = std::max({ std::abs(c1L[i]), std::abs(c1R[i]),
+                                           std::abs(c2L[i]), std::abs(c2R[i]),
+                                           std::abs(c3L[i]), std::abs(c3R[i]) });
+                b0BlkPeak = std::max(b0BlkPeak, p);
+            }
+
+            if (stepBoard2) {
+                float* b2L1 = board2ScratchL1_.data();
+                float* b2R1 = board2ScratchR1_.data();
+                float* b2L2 = board2ScratchL2_.data();
+                float* b2R2 = board2ScratchR2_.data();
+                float* b2L3 = board2ScratchL3_.data();
+                float* b2R3 = board2ScratchR3_.data();
+                // EXT IN feeds primary board only so static/thru external input never doubles in level.
+                board2_.renderHostBlock(b2L1, b2R1, b2L2, b2R2, b2L3, b2R3, nullptr, nullptr, chunk);
+                if (board2AudioActive) {
+                    for (int i = 0; i < chunk; ++i) {
+                        const float p = std::max({ std::abs(b2L1[i]), std::abs(b2R1[i]),
+                                                   std::abs(b2L2[i]), std::abs(b2R2[i]),
+                                                   std::abs(b2L3[i]), std::abs(b2R3[i]) });
+                        b2BlkPeak = std::max(b2BlkPeak, p);
+                        c1L[i] += b2L1[i];
+                        c1R[i] += b2R1[i];
+                        c2L[i] += b2L2[i];
+                        c2R[i] += b2R2[i];
+                        c3L[i] += b2L3[i];
+                        c3R[i] += b2R3[i];
+                    }
+                }
+            }
 
             for (int i = 0; i < chunk; ++i) {
                 const float gain = masterGainSmooth_.getNextValue();
@@ -1027,9 +1060,25 @@ void OpenVirusAProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::M
                 ch != out2RIdx && ch != out3LIdx && ch != out3RIdx)
                 buffer.clear(ch, 0, numSamples);
         }
+        constexpr float kTailSilenceThreshold = 1.0e-5f; // -100 dBFS
+        const int tailHold = boardTailHoldSamplesLocked();
+        const bool board0Latched = (countBoardLatchedVoicesLocked(0) > 0);
+        if (board0Latched || b0BlkPeak > kTailSilenceThreshold)
+            board0TailSamples_ = tailHold;
+        if (!board0Latched && b0BlkPeak <= kTailSilenceThreshold)
+            board0TailSamples_ = std::max(0, board0TailSamples_ - numSamples);
+        if (board2Latched || (board2AudioActive && b2BlkPeak > kTailSilenceThreshold))
+            board2TailSamples_ = tailHold;
+        if (!board2Latched && (!board2AudioActive || b2BlkPeak <= kTailSilenceThreshold))
+            board2TailSamples_ = std::max(0, board2TailSamples_ - numSamples);
+        if (board2SyncSamples_ > 0 && board2_.mcu.pendingRxCount() == 0)
+            board2SyncSamples_ = std::max(0, board2SyncSamples_ - numSamples);
+
         advanceModeSwitchLocked(numSamples);
         advanceMultiPcRestoreLocked(numSamples);
         advanceEditSettleLocked(numSamples);
+
+        board2ActiveAtomic_.store(isBoard2AwakeLocked(), std::memory_order_relaxed);
     }
     if (!canRender) {
         masterGainSmooth_.skip(numSamples);
@@ -1090,37 +1139,360 @@ void OpenVirusAProcessor::flushPendingEditLocked() {
     }
     uint8_t syx[267]{};
     writeSingleDumpSysex(0x00, 0x40, req.patch.data(), syx);
-    if (!board_.mcu.queueUartRxMessage(syx, sizeof(syx)))
+    if (board_.mcu.pendingRxCount() + sizeof(syx) >= virusa::Sab80c535::kUartQueueCap)
         return; // Retry on next block; never truncate a 267-byte Single dump.
+    if (board2_.isBooted() && board2_.mcu.pendingRxCount() + sizeof(syx) >= virusa::Sab80c535::kUartQueueCap)
+        return;
+    if (!board_.mcu.queueUartRxMessage(syx, sizeof(syx)))
+        return;
+    if (board2_.isBooted()) {
+        (void)board2_.mcu.queueUartRxMessage(syx, sizeof(syx));
+        bumpBoard2SyncLocked(lastTurboMidi_ ? 120 : 260);
+    }
     lastQueuedEditSeq_ = req.seq;
     editSettleActive_ = true;
     editSettleSamples_ = msToSamplesLocked(lastTurboMidi_ ? 60 : 160);
 }
 
-void OpenVirusAProcessor::flushCommandsLocked() {
+int OpenVirusAProcessor::boardTailHoldSamplesLocked() const noexcept {
+    const bool delayOffInSingle = !isBoardInMultiLocked() &&
+                                  board_.sysRam.size() >= 128u &&
+                                  (board_.sysRam[113] & 0x7Fu) == 0u;
+    return msToSamplesLocked(delayOffInSingle ? 250 : 1000);
+}
+
+bool OpenVirusAProcessor::isBoard2AwakeLocked() const noexcept {
+    if (!board2_.isBooted())
+        return false;
+    return countBoardLatchedVoicesLocked(1) > 0 || board2TailSamples_ > 0 ||
+           board2SyncSamples_ > 0 || board2_.mcu.pendingRxCount() > 0;
+}
+
+void OpenVirusAProcessor::resetVoiceRoutingLocked() noexcept {
+    for (auto& chOwners : noteOwner_)
+        chOwners.fill(-1);
+    for (int b = 0; b < kNumBoards; ++b) {
+        boardHeldLo_[static_cast<size_t>(b)].fill(0);
+        boardHeldHi_[static_cast<size_t>(b)].fill(0);
+        boardSustainedLo_[static_cast<size_t>(b)].fill(0);
+        boardSustainedHi_[static_cast<size_t>(b)].fill(0);
+        boardLatchedCountAtomic_[static_cast<size_t>(b)].store(0, std::memory_order_relaxed);
+    }
+    activeNotesChLo_.fill(0);
+    activeNotesChHi_.fill(0);
+    sustainDown_.fill(false);
+    nextBoardCh_.fill(0);
+    heldLo_ = 0;
+    heldHi_ = 0;
+    heldNotesLo.store(0, std::memory_order_relaxed);
+    heldNotesHi.store(0, std::memory_order_relaxed);
+    board0TailSamples_ = 0;
+    board2TailSamples_ = 0;
+    board2SyncSamples_ = 0;
+    board2ClockPlaying_ = false;
+    board2ActiveAtomic_.store(false, std::memory_order_relaxed);
+}
+
+void OpenVirusAProcessor::updateBoardLatchedTelemetryLocked() noexcept {
+    for (int b = 0; b < kNumBoards; ++b)
+        boardLatchedCountAtomic_[static_cast<size_t>(b)].store(countBoardLatchedVoicesLocked(b), std::memory_order_relaxed);
+}
+
+void OpenVirusAProcessor::bumpBoard2SyncLocked(int settleMs) noexcept {
+    if (!board2_.isBooted() || settleMs <= 0)
+        return;
+    board2SyncSamples_ = std::max(board2SyncSamples_, msToSamplesLocked(settleMs));
+}
+
+void OpenVirusAProcessor::pushMirrorMidiLocked(const uint8_t* bytes, size_t len, int settleMs) {
+    if (bytes == nullptr || len == 0)
+        return;
+    board_.pushMidiMessage(bytes, len);
+    if (!board2_.isBooted())
+        return;
+    board2_.pushMidiMessage(bytes, len);
+    bumpBoard2SyncLocked(settleMs);
+}
+
+bool OpenVirusAProcessor::shouldForcePrimaryBoardLocked(uint8_t ch) const noexcept {
+    if (!board2_.isBooted())
+        return true;
+    if (!isBoardInMultiLocked()) {
+        if (board_.sysRam.size() < 256u)
+            return false;
+        const uint8_t keyMode = board_.sysRam[94] & 0x7Fu;
+        const uint8_t arpMode = board_.sysRam[128u + 1u] & 0x7Fu;
+        return keyMode != 0u || arpMode != 0u;
+    }
+    if (board_.sysRam.size() < 0x1300u || (board_.sysRam[0x0200u] & 0x80u) != 0u)
+        return false;
+    const uint8_t chMask = ch & 0x0Fu;
+    for (size_t p = 0; p < 16u; ++p) {
+        const uint8_t partCh = board_.sysRam[0x1200u + 64u + p] & 0x0Fu;
+        const bool partEnabled = (board_.sysRam[0x1200u + 240u + p] & 0x01u) != 0u;
+        if (!partEnabled || partCh != chMask)
+            continue;
+        const size_t partBase = 0x0200u + p * 0x100u;
+        const uint8_t keyMode = board_.sysRam[partBase + 94u] & 0x7Fu;
+        const uint8_t arpMode = board_.sysRam[partBase + 128u + 1u] & 0x7Fu;
+        if (keyMode != 0u || arpMode != 0u)
+            return true;
+    }
+    return false;
+}
+
+int OpenVirusAProcessor::countBoardLatchedVoicesLocked(int boardIdx) const noexcept {
+    if (boardIdx < 0 || boardIdx >= kNumBoards)
+        return 0;
+    const size_t b = static_cast<size_t>(boardIdx);
+    int total = 0;
+    for (size_t ch = 0; ch < 16u; ++ch) {
+        total += popcount64(boardHeldLo_[b][ch] | boardSustainedLo_[b][ch]);
+        total += popcount64(boardHeldHi_[b][ch] | boardSustainedHi_[b][ch]);
+    }
+    return total;
+}
+
+int OpenVirusAProcessor::selectBoardForNoteLocked(uint8_t ch, uint8_t note) noexcept {
+    if (!board2_.isBooted())
+        return 0;
+    const int8_t existing = noteOwner_[ch][note];
+    if (existing >= 0 && existing < kNumBoards)
+        return existing;
+    if (isParamBitSet(boardSustainedLo_[0][ch], boardSustainedHi_[0][ch], note))
+        return 0;
+    if (isParamBitSet(boardSustainedLo_[1][ch], boardSustainedHi_[1][ch], note))
+        return 1;
+    if (shouldForcePrimaryBoardLocked(ch))
+        return 0;
+    const int load0 = countBoardLatchedVoicesLocked(0);
+    const int load1 = countBoardLatchedVoicesLocked(1);
+    if (load0 < load1) {
+        nextBoardCh_[ch] = 1u;
+        return 0;
+    }
+    if (load1 < load0) {
+        nextBoardCh_[ch] = 0u;
+        return 1;
+    }
+    if (load0 == 0 && board0TailSamples_ <= 0) {
+        nextBoardCh_[ch] = 1u;
+        return 0;
+    }
+    const int picked = static_cast<int>(nextBoardCh_[ch] & 1u);
+    nextBoardCh_[ch] = static_cast<uint8_t>(1u - picked);
+    return picked;
+}
+
+void OpenVirusAProcessor::routeNoteOnLocked(uint8_t ch, uint8_t note, uint8_t vel) {
+    const uint8_t c = ch & 0x0Fu;
+    const uint8_t n = note & 0x7Fu;
+    const uint8_t v = static_cast<uint8_t>(std::clamp(static_cast<int>(vel & 0x7Fu), 1, 127));
+    const int target = selectBoardForNoteLocked(c, n);
+    const size_t bIdx = static_cast<size_t>(target);
+
+    noteOwner_[c][n] = static_cast<int8_t>(target);
+    setParamBit(boardHeldLo_[bIdx][c], boardHeldHi_[bIdx][c], n);
+    clearParamBit(boardSustainedLo_[bIdx][c], boardSustainedHi_[bIdx][c], n);
+    setParamBit(activeNotesChLo_[c], activeNotesChHi_[c], n);
+    setParamBit(heldLo_, heldHi_, n);
+    heldNotesLo.store(heldLo_, std::memory_order_relaxed);
+    heldNotesHi.store(heldHi_, std::memory_order_relaxed);
+    updateBoardLatchedTelemetryLocked();
+
+    const uint8_t msg[3] = { static_cast<uint8_t>(0x90u | c), n, v };
+    if (target == 1) {
+        board2_.pushMidiMessage(msg, 3);
+        board2TailSamples_ = std::max(board2TailSamples_, boardTailHoldSamplesLocked());
+        return;
+    }
+    board_.pushMidiMessage(msg, 3);
+    board0TailSamples_ = std::max(board0TailSamples_, boardTailHoldSamplesLocked());
+}
+
+void OpenVirusAProcessor::routeNoteOffLocked(uint8_t ch, uint8_t note, uint8_t vel) {
+    const uint8_t c = ch & 0x0Fu;
+    const uint8_t n = note & 0x7Fu;
+    const uint8_t msg[3] = { static_cast<uint8_t>(0x80u | c), n, static_cast<uint8_t>(vel & 0x7Fu) };
+
+    const int8_t owner = noteOwner_[c][n];
+    noteOwner_[c][n] = -1;
+    clearParamBit(activeNotesChLo_[c], activeNotesChHi_[c], n);
+    recomputeHeldNotesLocked();
+
+    if (owner >= 0 && owner < kNumBoards) {
+        const size_t bIdx = static_cast<size_t>(owner);
+        clearParamBit(boardHeldLo_[bIdx][c], boardHeldHi_[bIdx][c], n);
+        if (sustainDown_[c])
+            setParamBit(boardSustainedLo_[bIdx][c], boardSustainedHi_[bIdx][c], n);
+        updateBoardLatchedTelemetryLocked();
+        if (owner == 1) {
+            board2_.pushMidiMessage(msg, 3);
+            board2TailSamples_ = std::max(board2TailSamples_, boardTailHoldSamplesLocked());
+            return;
+        }
+        board_.pushMidiMessage(msg, 3);
+        board0TailSamples_ = std::max(board0TailSamples_, boardTailHoldSamplesLocked());
+        return;
+    }
+
+    board_.pushMidiMessage(msg, 3);
+    if (isBoard2AwakeLocked())
+        board2_.pushMidiMessage(msg, 3);
+}
+
+void OpenVirusAProcessor::handleSustainPedalLocked(uint8_t ch, uint8_t effVal) {
+    const uint8_t c = ch & 0x0Fu;
+    const uint8_t v = effVal & 0x7Fu;
+    const bool down = (v >= 64u);
+    const bool wasDown = sustainDown_[c];
+    sustainDown_[c] = down;
+    if (wasDown && !down) {
+        const bool b2HadSustained = (boardSustainedLo_[1][c] != 0ULL || boardSustainedHi_[1][c] != 0ULL);
+        boardSustainedLo_[0][c] = 0;
+        boardSustainedHi_[0][c] = 0;
+        boardSustainedLo_[1][c] = 0;
+        boardSustainedHi_[1][c] = 0;
+        updateBoardLatchedTelemetryLocked();
+        if (b2HadSustained)
+            board2TailSamples_ = std::max(board2TailSamples_, boardTailHoldSamplesLocked());
+    }
+    const uint8_t msg[3] = { static_cast<uint8_t>(0xB0u | c), 64u, v };
+    pushMirrorMidiLocked(msg, 3, 40);
+}
+
+void OpenVirusAProcessor::dispatchMidiMessageLocked(const uint8_t* raw, int len,
+                                                    const suite::RtSettings& rt, bool fromHost) {
+    if (raw == nullptr || len <= 0)
+        return;
+    const uint8_t stByte = raw[0];
+    const bool isChanMsg = (stByte >= 0x80u && stByte <= 0xEFu);
+    const uint8_t ch = stByte & 0x0Fu;
+    if (fromHost && rt.midiChannelFilter > 0 && isChanMsg && (static_cast<int>(ch) + 1) != rt.midiChannelFilter)
+        return;
+
+    const uint8_t status = stByte & 0xF0u;
+    // OS 2.80 maps CC 6/38/98/99 directly to Page A (no NRPN), so only gate Virus SysEx param changes.
+    if (isVirusParamChangeSysex(raw, static_cast<size_t>(len))) {
+        if (fromHost && !rt.nrpnEnabled)
+            return;
+        if (raw[6] == static_cast<uint8_t>(SysExPage::PageC) && raw[8] == kPageCMultiPrgChgIdx)
+            resetMultiPcStateLocked();
+        int settleMs = 40;
+        if (raw[6] == static_cast<uint8_t>(SysExPage::PageC) && raw[8] == 0x7Au)
+            settleMs = (raw[9] == 0x02u) ? 500 : 200;
+        pushMirrorMidiLocked(raw, static_cast<size_t>(len), settleMs);
+        return;
+    }
+    if (isVirusDumpRequestSysex(raw, static_cast<size_t>(len))) {
+        board_.pushMidiMessage(raw, static_cast<size_t>(len));
+        return;
+    }
+    if (fromHost && rt.ignoreProgramChange && status == 0xC0u && len >= 2)
+        return;
+
+    if (status == 0xB0u && len >= 3) {
+        const int cc = static_cast<int>(raw[1] & 0x7Fu);
+        const int val = static_cast<int>(raw[2] & 0x7Fu);
+        if (fromHost)
+            midiCc_.applyCc(cc, val);
+        if (cc == 121) {
+            applyMidiResetAllControllersLocked();
+            pushMirrorMidiLocked(raw, static_cast<size_t>(len), 40);
+            return;
+        }
+        if (cc == 120 || cc == 123) {
+            applyChannelPanicLocked(ch, cc);
+            return;
+        }
+        if (cc == 1) {
+            modWheel_ = static_cast<float>(val) / 127.0f;
+            modWheelNow.store(modWheel_, std::memory_order_relaxed);
+        }
+        if (cc == 64) {
+            const uint8_t effVal = static_cast<uint8_t>((fromHost && rt.sustainInverted) ? (127 - val) : val);
+            handleSustainPedalLocked(ch, effVal);
+            return;
+        }
+        trackMidiEventLocked(raw, len);
+        pushMirrorMidiLocked(raw, static_cast<size_t>(len), (cc == 0x20) ? 60 : 40);
+        return;
+    }
+    if (status == 0x90u && len >= 3) {
+        const uint8_t note = raw[1] & 0x7Fu;
+        const uint8_t rawVel = raw[2] & 0x7Fu;
+        if (rawVel == 0u) {
+            routeNoteOffLocked(ch, note, 0u);
+            return;
+        }
+        uint8_t vel = rawVel;
+        if (fromHost && std::abs(rt.velocityCurve) > 1e-4f)
+            vel = static_cast<uint8_t>(suite::shapeVelocity127(rawVel, rt.velocityCurve));
+        routeNoteOnLocked(ch, note, vel);
+        return;
+    }
+    if (status == 0x80u && len >= 3) {
+        routeNoteOffLocked(ch, raw[1] & 0x7Fu, raw[2] & 0x7Fu);
+        return;
+    }
+    if (status == 0xD0u && len >= 2) {
+        const uint8_t rawAt = raw[1] & 0x7Fu;
+        uint8_t shapedAt = rawAt;
+        if (fromHost && std::abs(rt.aftertouchCurve) > 1e-4f)
+            shapedAt = static_cast<uint8_t>(suite::shapeVelocity127(rawAt, rt.aftertouchCurve));
+        const uint8_t msg[2] = { stByte, shapedAt };
+        pushMirrorMidiLocked(msg, 2, 40);
+        return;
+    }
+    if (status == 0xA0u && len >= 3) {
+        const uint8_t note = raw[1] & 0x7Fu;
+        const uint8_t rawAt = raw[2] & 0x7Fu;
+        uint8_t shapedAt = rawAt;
+        if (fromHost && std::abs(rt.aftertouchCurve) > 1e-4f)
+            shapedAt = static_cast<uint8_t>(suite::shapeVelocity127(rawAt, rt.aftertouchCurve));
+        const uint8_t msg[3] = { stByte, note, shapedAt };
+        board_.pushMidiMessage(msg, 3);
+        const bool sendToBoard2 = board2_.isBooted() &&
+            (noteOwner_[ch][note] == 1 ||
+             isParamBitSet(boardSustainedLo_[1][ch], boardSustainedHi_[1][ch], note) ||
+             board2TailSamples_ > 0);
+        if (sendToBoard2)
+            board2_.pushMidiMessage(msg, 3);
+        return;
+    }
+    if (stByte >= 0xF8u) {
+        board_.pushMidiMessage(raw, static_cast<size_t>(len));
+        if ((stByte == 0xFFu && board2_.isBooted()) || isBoard2AwakeLocked())
+            board2_.pushMidiMessage(raw, static_cast<size_t>(len));
+        return;
+    }
+    trackMidiEventLocked(raw, len);
+    int settleMs = 40;
+    if (status == 0xC0u)
+        settleMs = 220;
+    if (stByte == 0xF0u)
+        settleMs = lastTurboMidi_ ? 140 : 260;
+    pushMirrorMidiLocked(raw, static_cast<size_t>(len), settleMs);
+}
+
+void OpenVirusAProcessor::flushCommandsLocked(const suite::RtSettings& rt) {
     PendingCmd cmd;
     while (cmdFifo_.pop(cmd)) {
         switch (cmd.type) {
-            case PendingCmd::NoteOn: {
-                const uint8_t m[3] = { 0x90, static_cast<uint8_t>(cmd.a & 0x7F),
-                                       static_cast<uint8_t>(std::clamp(cmd.b, 1, 127)) };
-                trackMidiEventLocked(m, 3);
-                board_.pushMidiMessage(m, 3);
+            case PendingCmd::NoteOn:
+                routeNoteOnLocked(0u, static_cast<uint8_t>(cmd.a & 0x7F),
+                                  static_cast<uint8_t>(std::clamp(cmd.b, 1, 127)));
                 break;
-            }
-            case PendingCmd::NoteOff: {
-                const uint8_t m[3] = { 0x80, static_cast<uint8_t>(cmd.a & 0x7F), 0 };
-                trackMidiEventLocked(m, 3);
-                board_.pushMidiMessage(m, 3);
+            case PendingCmd::NoteOff:
+                routeNoteOffLocked(0u, static_cast<uint8_t>(cmd.a & 0x7F), 0u);
                 break;
-            }
             case PendingCmd::PitchWheel14: {
                 const int v = std::clamp(cmd.a, 0, 16383);
                 const uint8_t m[3] = { 0xE0, static_cast<uint8_t>(v & 0x7F),
                                        static_cast<uint8_t>((v >> 7) & 0x7F) };
                 pitchBend_ = static_cast<float>(v - 8192) / 8192.0f;
                 pitchBendNow.store(pitchBend_, std::memory_order_relaxed);
-                board_.pushMidiMessage(m, 3);
+                pushMirrorMidiLocked(m, 3, 40);
                 break;
             }
             case PendingCmd::ModWheel7: {
@@ -1128,18 +1500,24 @@ void OpenVirusAProcessor::flushCommandsLocked() {
                 const uint8_t m[3] = { 0xB0, 1, static_cast<uint8_t>(v) };
                 modWheel_ = static_cast<float>(v) / 127.0f;
                 modWheelNow.store(modWheel_, std::memory_order_relaxed);
-                board_.pushMidiMessage(m, 3);
+                pushMirrorMidiLocked(m, 3, 40);
                 break;
             }
             case PendingCmd::Aftertouch7: {
                 const int v = std::clamp(cmd.a, 0, 127);
                 const uint8_t m[2] = { 0xD0, static_cast<uint8_t>(v) };
-                board_.pushMidiMessage(m, 2);
+                pushMirrorMidiLocked(m, 2, 40);
                 break;
             }
             case PendingCmd::PotSet:
-                if (cmd.a >= 0 && cmd.a < 32)
-                    board_.setPotRaw(cmd.a, static_cast<uint8_t>(std::clamp(cmd.b, 0, 255)));
+                if (cmd.a >= 0 && cmd.a < 32) {
+                    const uint8_t potVal = static_cast<uint8_t>(std::clamp(cmd.b, 0, 255));
+                    board_.setPotRaw(cmd.a, potVal);
+                    if (board2_.isBooted()) {
+                        board2_.setPotRaw(cmd.a, potVal);
+                        bumpBoard2SyncLocked(60);
+                    }
+                }
                 break;
             case PendingCmd::SwitchSet: {
                 const int sw = cmd.a;
@@ -1148,6 +1526,10 @@ void OpenVirusAProcessor::flushCommandsLocked() {
                 const bool down = (cmd.b != 0);
                 if (down) {
                     board_.setSwitch(sw, true);
+                    if (board2_.isBooted()) {
+                        board2_.setSwitch(sw, true);
+                        bumpBoard2SyncLocked(120);
+                    }
                     switchDownAtomic_[static_cast<size_t>(sw)].store(true, std::memory_order_relaxed);
                     switchHoldSamples_[static_cast<size_t>(sw)] = msToSamplesLocked(45);
                     switchPendingRelease_[static_cast<size_t>(sw)] = false;
@@ -1158,6 +1540,10 @@ void OpenVirusAProcessor::flushCommandsLocked() {
                     break;
                 }
                 board_.setSwitch(sw, false);
+                if (board2_.isBooted()) {
+                    board2_.setSwitch(sw, false);
+                    bumpBoard2SyncLocked(80);
+                }
                 switchDownAtomic_[static_cast<size_t>(sw)].store(false, std::memory_order_relaxed);
                 break;
             }
@@ -1171,14 +1557,15 @@ void OpenVirusAProcessor::flushCommandsLocked() {
                                                 static_cast<uint8_t>(cmd.b),
                                                 static_cast<uint8_t>(cmd.c),
                                                 cmd.data[0]);
-                board_.pushMidiMessage(syx.data(), syx.size());
+                int settleMs = 40;
+                if (page == SysExPage::PageC && cmd.c == 0x7A)
+                    settleMs = (cmd.data[0] == 0x02u) ? 500 : 200;
+                pushMirrorMidiLocked(syx.data(), syx.size(), settleMs);
                 break;
             }
             case PendingCmd::MidiShort:
-                if (cmd.len > 0 && cmd.len <= 3) {
-                    trackMidiEventLocked(cmd.data, cmd.len);
-                    board_.pushMidiMessage(cmd.data, cmd.len);
-                }
+                if (cmd.len > 0 && cmd.len <= 3)
+                    dispatchMidiMessageLocked(cmd.data, static_cast<int>(cmd.len), rt, false);
                 break;
             case PendingCmd::SelectBankProg: {
                 const int bank = std::clamp(cmd.a, 0, 4);
@@ -1210,12 +1597,12 @@ void OpenVirusAProcessor::flushCommandsLocked() {
                     if (!isBoardInMultiLocked()) {
                         const uint8_t msg[5] = { 0xB0, 0x20, static_cast<uint8_t>(bank),
                                                  0xC0, static_cast<uint8_t>(prog) };
-                        board_.pushMidiMessage(msg, 5);
+                        pushMirrorMidiLocked(msg, 5, 220);
                         break;
                     }
                     // OS 2.80 PageC part=0x00 idx=0x7A: 0=Single, 1=Multi-Single, 2=Multi.
                     const auto syx = makeParamSysex(SysExPage::PageC, 0x00, 0x7A, 0x00);
-                    board_.pushMidiMessage(syx.data(), syx.size());
+                    pushMirrorMidiLocked(syx.data(), syx.size(), 200);
                     inMultiMode_ = false;
                     modeCooldownSamples_ = msToSamplesLocked(kModeCooldownMs);
                     pendingProgramAfterMode_ = true;
@@ -1247,7 +1634,7 @@ void OpenVirusAProcessor::flushCommandsLocked() {
                     break;
                 }
                 const auto syx = makeParamSysex(SysExPage::PageC, 0x00, 0x7A, 0x02);
-                board_.pushMidiMessage(syx.data(), syx.size());
+                pushMirrorMidiLocked(syx.data(), syx.size(), 500);
                 inMultiMode_ = true;
                 pendingProgramAfterMode_ = true;
                 pendingTargetBank_ = 4;
@@ -1277,7 +1664,7 @@ void OpenVirusAProcessor::advanceModeSwitchLocked(int numSamples) {
     if (pendingModeSwitch_ && modeCooldownSamples_ <= 0) {
         pendingModeSwitch_ = false;
         const auto syx = makeParamSysex(SysExPage::PageC, 0x00, 0x7A, 0x02);
-        board_.pushMidiMessage(syx.data(), syx.size());
+        pushMirrorMidiLocked(syx.data(), syx.size(), 500);
         inMultiMode_ = true;
         pendingProgramAfterMode_ = true;
         pendingProgDelaySamples_ = msToSamplesLocked(kModeToMultiDelayMs);
@@ -1293,7 +1680,7 @@ void OpenVirusAProcessor::advanceModeSwitchLocked(int numSamples) {
     if (pendingTargetBank_ < 4) {
         const uint8_t msg[5] = { 0xB0, 0x20, static_cast<uint8_t>(pendingTargetBank_),
                                  0xC0, static_cast<uint8_t>(pendingTargetProg_) };
-        board_.pushMidiMessage(msg, 5);
+        pushMirrorMidiLocked(msg, 5, 220);
         return;
     }
     sendUiMultiProgramChangeLocked(pendingTargetProg_);
@@ -1317,13 +1704,17 @@ void OpenVirusAProcessor::sendUiMultiProgramChangeLocked(int prog) {
         if (multiPcState_ == MultiPcState::PendingRestore)
             multiPcRestoreSamples_ = msToSamplesLocked(lastTurboMidi_ ? kMultiPcRestoreTurboMs : kMultiPcRestoreSlowMs);
         const uint8_t pc[2] = { 0xC0u, static_cast<uint8_t>(clamped) };
-        board_.pushMidiMessage(pc, 2);
+        pushMirrorMidiLocked(pc, 2, 220);
         return;
     }
     // OS 2.80 commits PageC #86 asynchronously (~2-4 ms); wait for sysRam[0x2456] before sending 0xC0.
     const auto enable = makeParamSysex(SysExPage::PageC, 0x00, kPageCMultiPrgChgIdx, 1u);
     if (!board_.mcu.queueUartRxMessage(enable.data(), enable.size()))
         return;
+    if (board2_.isBooted()) {
+        (void)board2_.mcu.queueUartRxMessage(enable.data(), enable.size());
+        bumpBoard2SyncLocked(kMultiPcEnableTimeoutMs + 50);
+    }
     multiPcState_ = MultiPcState::PendingEnable;
     multiPcTargetProg_ = clamped;
     multiPcRestoreSamples_ = msToSamplesLocked(kMultiPcEnableTimeoutMs);
@@ -1342,7 +1733,7 @@ void OpenVirusAProcessor::advanceMultiPcRestoreLocked(int numSamples) {
             return;
         if (multiPcEnabled && multiPcTargetProg_ >= 0 && inMultiMode_) {
             const uint8_t pc[2] = { 0xC0u, static_cast<uint8_t>(multiPcTargetProg_) };
-            board_.pushMidiMessage(pc, 2);
+            pushMirrorMidiLocked(pc, 2, 220);
         }
         multiPcTargetProg_ = -1;
         multiPcState_ = MultiPcState::PendingRestore;
@@ -1367,6 +1758,10 @@ void OpenVirusAProcessor::advanceMultiPcRestoreLocked(int numSamples) {
     const auto restore = makeParamSysex(SysExPage::PageC, 0x00, kPageCMultiPrgChgIdx, 0u);
     if (!board_.mcu.queueUartRxMessage(restore.data(), restore.size()))
         return;
+    if (board2_.isBooted()) {
+        (void)board2_.mcu.queueUartRxMessage(restore.data(), restore.size());
+        bumpBoard2SyncLocked(lastTurboMidi_ ? 60 : 120);
+    }
     multiPcState_ = MultiPcState::SettlingRestore;
     multiPcRestoreSamples_ = msToSamplesLocked(lastTurboMidi_ ? 30 : 80);
 }
@@ -1393,6 +1788,10 @@ void OpenVirusAProcessor::advanceButtonDwellLocked(int numSamples) {
         if (switchHoldSamples_[idx] <= 0 && switchPendingRelease_[idx]) {
             switchPendingRelease_[idx] = false;
             board_.setSwitch(sw, false);
+            if (board2_.isBooted()) {
+                board2_.setSwitch(sw, false);
+                bumpBoard2SyncLocked(80);
+            }
             switchDownAtomic_[idx].store(false, std::memory_order_relaxed);
         }
     }
@@ -1494,10 +1893,15 @@ void OpenVirusAProcessor::syncApvtsToBoardLocked(int numSamples) {
         lastKnobSent_[i].store(v, std::memory_order_relaxed);
         if (k.page == SysExPage::PageA || k.page == SysExPage::PageB) {
             const auto syx = makeParamSysex(k.page, 0x40, k.paramIdx, static_cast<uint8_t>(v));
-            board_.pushMidiMessage(syx.data(), syx.size());
+            pushMirrorMidiLocked(syx.data(), syx.size(), 40);
             continue;
         }
-        board_.setPotRaw(k.hwPot, static_cast<uint8_t>(std::min(255, v * 2 + (v > 63 ? 1 : 0))));
+        const uint8_t potVal = static_cast<uint8_t>(std::min(255, v * 2 + (v > 63 ? 1 : 0)));
+        board_.setPotRaw(k.hwPot, potVal);
+        if (board2_.isBooted()) {
+            board2_.setPotRaw(k.hwPot, potVal);
+            bumpBoard2SyncLocked(60);
+        }
     }
 
     for (size_t i = 0; i < kNumDeepParams; ++i) {
@@ -1510,7 +1914,7 @@ void OpenVirusAProcessor::syncApvtsToBoardLocked(int numSamples) {
         const auto& d = kDeepParams[i];
         const int boardV = (std::strstr(d.id, "assign_dest") != nullptr) ? std::min(v, kLastAssignDest) : v;
         const auto syx = makeParamSysex(d.page, 0x40, d.paramIdx, static_cast<uint8_t>(boardV));
-        board_.pushMidiMessage(syx.data(), syx.size());
+        pushMirrorMidiLocked(syx.data(), syx.size(), 40);
     }
 
     for (size_t i = 0; i < kNumCtrlParams; ++i) {
@@ -1523,7 +1927,7 @@ void OpenVirusAProcessor::syncApvtsToBoardLocked(int numSamples) {
         const auto& c = kControlParams[i];
         const uint8_t part = (c.page == SysExPage::PageC) ? 0x00 : 0x40;
         const auto syx = makeParamSysex(c.page, part, c.paramIdx, static_cast<uint8_t>(v));
-        board_.pushMidiMessage(syx.data(), syx.size());
+        pushMirrorMidiLocked(syx.data(), syx.size(), 40);
     }
 
     paramPaceSamples_ = static_cast<int>(static_cast<double>(board_.mcu.pendingRxCount() - queuedBefore) * hostSampleRate_ / 3125.0);
@@ -1591,25 +1995,35 @@ void OpenVirusAProcessor::applyMidiResetAllControllersLocked() {
 void OpenVirusAProcessor::releaseTrackedNotesLocked(int channel0to15) {
     const uint8_t firstCh = (channel0to15 >= 0 && channel0to15 < 16) ? static_cast<uint8_t>(channel0to15) : 0u;
     const uint8_t lastCh = (channel0to15 >= 0 && channel0to15 < 16) ? static_cast<uint8_t>(channel0to15) : 15u;
+    bool releasedOnBoard2 = false;
     for (uint8_t ch = firstCh; ch <= lastCh; ++ch) {
-        uint64_t lo = activeNotesChLo_[ch];
-        uint64_t hi = activeNotesChHi_[ch];
-        for (int n = 0; lo != 0 && n < 64; ++n, lo >>= 1) {
-            if (lo & 1ULL) {
-                const uint8_t off[3] = { static_cast<uint8_t>(0x80 | ch), static_cast<uint8_t>(n), 0 };
-                board_.pushMidiMessage(off, 3);
+        for (int n = 0; n < 128; ++n) {
+            const int8_t owner = noteOwner_[ch][static_cast<size_t>(n)];
+            if (owner < 0)
+                continue;
+            noteOwner_[ch][static_cast<size_t>(n)] = -1;
+            const uint8_t off[3] = { static_cast<uint8_t>(0x80u | ch), static_cast<uint8_t>(n), 0 };
+            if (owner == 1 && board2_.isBooted()) {
+                board2_.pushMidiMessage(off, 3);
+                releasedOnBoard2 = true;
+                continue;
             }
-        }
-        for (int n = 0; hi != 0 && n < 64; ++n, hi >>= 1) {
-            if (hi & 1ULL) {
-                const uint8_t off[3] = { static_cast<uint8_t>(0x80 | ch), static_cast<uint8_t>(64 + n), 0 };
-                board_.pushMidiMessage(off, 3);
-            }
+            board_.pushMidiMessage(off, 3);
         }
         activeNotesChLo_[ch] = 0;
         activeNotesChHi_[ch] = 0;
+        for (size_t b = 0; b < static_cast<size_t>(kNumBoards); ++b) {
+            boardHeldLo_[b][ch] = 0;
+            boardHeldHi_[b][ch] = 0;
+            boardSustainedLo_[b][ch] = 0;
+            boardSustainedHi_[b][ch] = 0;
+        }
+        sustainDown_[ch] = false;
     }
+    if (releasedOnBoard2)
+        board2TailSamples_ = std::max(board2TailSamples_, boardTailHoldSamplesLocked());
     recomputeHeldNotesLocked();
+    updateBoardLatchedTelemetryLocked();
 }
 
 void OpenVirusAProcessor::applyChannelPanicLocked(uint8_t channel0to15, int cc) {
@@ -1617,8 +2031,8 @@ void OpenVirusAProcessor::applyChannelPanicLocked(uint8_t channel0to15, int cc) 
     releaseTrackedNotesLocked(static_cast<int>(ch));
     const uint8_t cc64[3] = { static_cast<uint8_t>(0xB0u | ch), 64, 0 };
     const uint8_t ccMsg[3] = { static_cast<uint8_t>(0xB0u | ch), static_cast<uint8_t>(cc & 0x7F), 0 };
-    board_.pushMidiMessage(cc64, 3);
-    board_.pushMidiMessage(ccMsg, 3);
+    pushMirrorMidiLocked(cc64, 3, 60);
+    pushMirrorMidiLocked(ccMsg, 3, 60);
     if (cc == 120)
         analogUnison_.reset();
 }
@@ -1634,19 +2048,25 @@ void OpenVirusAProcessor::applyPanicLocked() {
         const uint8_t cc120[3] = { static_cast<uint8_t>(0xB0 | ch), 120, 0 };
         const uint8_t cc123[3] = { static_cast<uint8_t>(0xB0 | ch), 123, 0 };
         const uint8_t pb[3] = { static_cast<uint8_t>(0xE0 | ch), 0x00, 0x40 };
-        board_.pushMidiMessage(cc64, 3);
-        board_.pushMidiMessage(cc120, 3);
-        board_.pushMidiMessage(cc123, 3);
-        board_.pushMidiMessage(pb, 3);
+        pushMirrorMidiLocked(cc64, 3, 80);
+        pushMirrorMidiLocked(cc120, 3, 80);
+        pushMirrorMidiLocked(cc123, 3, 80);
+        pushMirrorMidiLocked(pb, 3, 80);
     }
     setToastLocked("MIDI Panic: all notes off");
 }
 
 void OpenVirusAProcessor::emitMidiClockLocked(int numSamples, double bpm, bool playing) {
+    const bool b2Awake = isBoard2AwakeLocked();
     if (!playing) {
         if (hostWasPlaying_) {
             board_.pushMidiByte(0xFC);
             hostWasPlaying_ = false;
+        }
+        if (board2ClockPlaying_) {
+            if (b2Awake)
+                board2_.pushMidiByte(0xFC);
+            board2ClockPlaying_ = false;
         }
         return;
     }
@@ -1655,10 +2075,18 @@ void OpenVirusAProcessor::emitMidiClockLocked(int numSamples, double bpm, bool p
         midiClockPhase_ = 0.0;
         hostWasPlaying_ = true;
     }
+    if (b2Awake && !board2ClockPlaying_) {
+        board2_.pushMidiByte(0xFA);
+        board2ClockPlaying_ = true;
+    }
+    if (!b2Awake)
+        board2ClockPlaying_ = false;
     const double ticksPerSample = (bpm * 24.0) / (60.0 * hostSampleRate_);
     midiClockPhase_ += ticksPerSample * static_cast<double>(numSamples);
     while (midiClockPhase_ >= 1.0) {
         board_.pushMidiByte(0xF8);
+        if (b2Awake)
+            board2_.pushMidiByte(0xF8);
         midiClockPhase_ -= 1.0;
     }
 }
@@ -2102,9 +2530,13 @@ void OpenVirusAProcessor::saveRomPathConfig(const juce::String& path) const {
 void OpenVirusAProcessor::swapBoardLocked(const virusa::VirusABoard& next, const char* romLabel) {
     board_.copyStateFrom(next);
     board_.setHostSampleRate(hostSampleRate_);
+    board2_.copyStateFrom(next);
+    board2_.setHostSampleRate(hostSampleRate_);
     boardLatencySamples_.store(board_.latencyHostSamples(), std::memory_order_relaxed);
     board_.setTurboMidi(extSettings_.rt.turboMidi);
+    board2_.setTurboMidi(extSettings_.rt.turboMidi);
     lastTurboMidi_ = extSettings_.rt.turboMidi;
+    resetVoiceRoutingLocked();
     resetModeAndEditStateLocked();
     if (romLabel != nullptr)
         copyCString(romLabelBuf_, romLabel);
@@ -2268,6 +2700,8 @@ void OpenVirusAProcessor::changeProgramName(int index, const juce::String& newNa
         const size_t base = (bank == 0 ? 0x10000u : 0x18000u) + size_t(prog) * 256u + 240u;
         if (base + 10 <= board_.nvram.size())
             writeAsciiName(board_.nvram.data() + base, 10, newName);
+        if (base + 10 <= board2_.nvram.size())
+            writeAsciiName(board2_.nvram.data() + base, 10, newName);
     }
     rebuildPatchManagerBanks();
 }
@@ -2550,6 +2984,8 @@ bool OpenVirusAProcessor::importSysexFromFile(const juce::File& file) {
             for (const auto& w : nvramWrites) {
                 if (w.offset + 256 <= board_.nvram.size())
                     std::memcpy(board_.nvram.data() + w.offset, w.patch.data(), 256);
+                if (w.offset + 256 <= board2_.nvram.size())
+                    std::memcpy(board2_.nvram.data() + w.offset, w.patch.data(), 256);
             }
         }
         rebuildPatchManagerBanks();

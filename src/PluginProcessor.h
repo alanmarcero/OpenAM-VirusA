@@ -35,6 +35,9 @@ public:
     static constexpr size_t kNumKnobParams = virusa::params::kPanelKnobs.size();
     static constexpr size_t kNumDeepParams = virusa::params::kDeepParams.size();
     static constexpr size_t kNumCtrlParams = virusa::params::kControlParams.size();
+    static constexpr int kNumBoards = 2;
+    static constexpr int kVoicesPerBoard = 12;
+    static constexpr int kTotalPolyphony = kNumBoards * kVoicesPerBoard;
 
     // Tear-free POD snapshot transported via TripleBuffer from Audio -> UI thread (zero heap allocs).
     struct UiSnapshotPod {
@@ -193,6 +196,17 @@ public:
     void setToastMessage(const juce::String& msg);
     void setUserBanksRootForTesting(const juce::File& root) { userBanksRoot_ = root; }
     suite::LastSessionState& lastSessionForTesting() { return lastSession_; }
+    int boardLatchedNoteCountForTesting(int boardIdx) const noexcept {
+        if (boardIdx < 0 || boardIdx >= kNumBoards)
+            return 0;
+        return boardLatchedCountAtomic_[static_cast<size_t>(boardIdx)].load(std::memory_order_relaxed);
+    }
+    bool isSecondaryBoardActiveForTesting() const noexcept {
+        return board2ActiveAtomic_.load(std::memory_order_relaxed);
+    }
+    uint64_t secondaryBoardSteppedBlocksForTesting() const noexcept {
+        return board2SteppedBlocksAtomic_.load(std::memory_order_relaxed);
+    }
 
     // Direct relaxed atomic telemetry for fast UI/test inspection
     std::atomic<float> pitchBendNow{ 0.0f };
@@ -281,7 +295,20 @@ private:
     void enqueueCmd(const PendingCmd& cmd) noexcept;
     void flushPendingToastLocked();
     void flushPendingEditLocked();
-    void flushCommandsLocked();
+    void flushCommandsLocked(const suite::RtSettings& rt);
+    int boardTailHoldSamplesLocked() const noexcept;
+    bool isBoard2AwakeLocked() const noexcept;
+    void resetVoiceRoutingLocked() noexcept;
+    void updateBoardLatchedTelemetryLocked() noexcept;
+    void bumpBoard2SyncLocked(int settleMs) noexcept;
+    void pushMirrorMidiLocked(const uint8_t* bytes, size_t len, int settleMs = 40);
+    bool shouldForcePrimaryBoardLocked(uint8_t ch) const noexcept;
+    int countBoardLatchedVoicesLocked(int boardIdx) const noexcept;
+    int selectBoardForNoteLocked(uint8_t ch, uint8_t note) noexcept;
+    void routeNoteOnLocked(uint8_t ch, uint8_t note, uint8_t vel);
+    void routeNoteOffLocked(uint8_t ch, uint8_t note, uint8_t vel);
+    void handleSustainPedalLocked(uint8_t ch, uint8_t effVal);
+    void dispatchMidiMessageLocked(const uint8_t* raw, int len, const suite::RtSettings& rt, bool fromHost);
     void resetMultiPcStateLocked() noexcept;
     void sendUiMultiProgramChangeLocked(int prog);
     void advanceModeSwitchLocked(int numSamples);
@@ -318,6 +345,7 @@ private:
 
     mutable std::mutex boardMutex_;
     virusa::VirusABoard board_;
+    virusa::VirusABoard board2_;
 
     juce::AudioProcessorValueTreeState apvts_;
     MidiCcMapping midiCc_{ apvts_ };
@@ -370,6 +398,12 @@ private:
     std::vector<float> auxScratchR2_;
     std::vector<float> auxScratchL3_;
     std::vector<float> auxScratchR3_;
+    std::vector<float> board2ScratchL1_;
+    std::vector<float> board2ScratchR1_;
+    std::vector<float> board2ScratchL2_;
+    std::vector<float> board2ScratchR2_;
+    std::vector<float> board2ScratchL3_;
+    std::vector<float> board2ScratchR3_;
     struct AuxDelayLine {
         std::array<float, suite::SafetyLimiter::kRingSize> ringL{};
         std::array<float, suite::SafetyLimiter::kRingSize> ringR{};
@@ -468,6 +502,20 @@ private:
     uint64_t heldHi_ = 0;
     std::array<uint64_t, 16> activeNotesChLo_{};
     std::array<uint64_t, 16> activeNotesChHi_{};
+    std::array<std::array<int8_t, 128>, 16> noteOwner_{};
+    std::array<std::array<uint64_t, 16>, kNumBoards> boardHeldLo_{};
+    std::array<std::array<uint64_t, 16>, kNumBoards> boardHeldHi_{};
+    std::array<std::array<uint64_t, 16>, kNumBoards> boardSustainedLo_{};
+    std::array<std::array<uint64_t, 16>, kNumBoards> boardSustainedHi_{};
+    std::array<bool, 16> sustainDown_{};
+    std::array<uint8_t, 16> nextBoardCh_{};
+    int board0TailSamples_ = 0;
+    int board2TailSamples_ = 0;
+    int board2SyncSamples_ = 0;
+    bool board2ClockPlaying_ = false;
+    std::atomic<bool> board2ActiveAtomic_{ false };
+    std::atomic<uint64_t> board2SteppedBlocksAtomic_{ 0 };
+    std::array<std::atomic<int>, kNumBoards> boardLatchedCountAtomic_{};
     float pitchBend_ = 0.0f;
     float modWheel_ = 0.0f;
     float peak1L_ = 0.0f;

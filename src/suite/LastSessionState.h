@@ -245,7 +245,10 @@ public:
             || exeLower.contains("pluginval")
             || exeLower.contains("vst3plugintesthost")
             || exeLower.contains("openamvirusashot")
-            || exeLower.startsWith("test_virusa_");
+            || exeLower.startsWith("test_virusa_")
+            || exeLower == "python"
+            || exeLower == "pythonw"
+            || exeLower.startsWith("python3");
     }
 
     static bool isPluginHelperProcess()

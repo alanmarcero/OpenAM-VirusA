@@ -1,4 +1,4 @@
-# Builds OpenAM-VirusA (Access Virus A Keyboard OS 2.80 Hardware Emulator) for:
+# Builds OpenAM-VirusA (Virus A Keyboard OS 2.80 Hardware Emulator) for:
 # - Windows: VST3, CLAP, Standalone .exe (.zip)
 # - macOS Universal (arm64;x86_64): VST3, AU, CLAP, Standalone .app (.zip + .pkg)
 # - Linux: VST3, LV2, CLAP, Standalone (.zip)
@@ -85,6 +85,8 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
+          $vst3Bins = @(Get-ChildItem -Path "build/OpenAMVirusA_artefacts/Release/VST3/OpenAM-VirusA.vst3/Contents/x86_64-win/*.vst3" -File -ErrorAction Stop)
+          if ($vst3Bins.Count -eq 0 -or ($vst3Bins | Where-Object { $_.Length -le 0 }).Count -gt 0) { throw "Missing or empty Windows VST3 binary under Contents/x86_64-win" }
           for ($i = 1; $i -le 6; $i++) {
             try { Invoke-WebRequest -Uri https://github.com/Tracktion/pluginval/releases/download/v1.0.4/pluginval_Windows.zip -OutFile pluginval.zip; Expand-Archive pluginval.zip -DestinationPath pluginval -Force; break }
             catch { if ($i -eq 6) { throw }; Start-Sleep -Seconds 10 }

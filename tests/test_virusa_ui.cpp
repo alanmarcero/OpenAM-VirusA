@@ -1814,6 +1814,161 @@ int main() {
         const auto recoveryFile = proc->lastSessionForTesting().standaloneSettingsFile();
         std::printf("SUITE-011 crash recovery reads %s\n", recoveryFile.getFullPathName().toRawUTF8());
         check(recoveryFile == standaloneOptions.getDefaultFile(), "Crash recovery checks the Standalone app settings file");
+        check(suite::LastSessionState::isPluginHelperProcessName("python") &&
+                  suite::LastSessionState::isPluginHelperProcessName("python3") &&
+                  suite::LastSessionState::isPluginHelperProcessName("python3.12") &&
+                  suite::LastSessionState::isPluginHelperProcessName("pythonw") &&
+                  !suite::LastSessionState::isPluginHelperProcessName("reaper"),
+              "LastSessionState excludes python/python3*/pythonw helper processes");
+    }
+
+    // 24-voice dual-board routing: idle board sleep, single-voice parity, 24-voice split, param sync, sustain & mono.
+    if (proc->getUiSnapshot().booted) {
+        auto p24 = std::make_unique<OpenVirusAProcessor>();
+        constexpr int kBlk = 256;
+        auto pe = p24->getExtendedSettings();
+        pe.rt.turboMidi = true;
+        pe.rt.postFx.enabled = false;
+        pe.rt.limiterMode = static_cast<int>(suite::SafetyLimiter::Mode::Off);
+        p24->applyExtendedSettings(pe);
+        p24->prepareToPlay(48000.0, kBlk);
+
+        auto runAudioMs = [&](int ms, const juce::MidiBuffer* firstIn, float* outPeak = nullptr) {
+            const int blocks = std::max(1, (ms * 48 + kBlk - 1) / kBlk);
+            juce::AudioBuffer<float> buf(2, kBlk);
+            juce::MidiBuffer midi;
+            double sumSq = 0.0;
+            float peak = 0.0f;
+            for (int b = 0; b < blocks; ++b) {
+                buf.clear();
+                midi.clear();
+                if (b == 0 && firstIn != nullptr)
+                    midi.addEvents(*firstIn, 0, -1, 0);
+                p24->processBlock(buf, midi);
+                for (int ch = 0; ch < 2; ++ch) {
+                    const float* ptr = buf.getReadPointer(ch);
+                    for (int s = 0; s < kBlk; ++s) {
+                        const float v = ptr[s];
+                        sumSq += static_cast<double>(v) * v;
+                        peak = std::max(peak, std::abs(v));
+                    }
+                }
+            }
+            if (outPeak != nullptr)
+                *outPeak = peak;
+            return static_cast<float>(std::sqrt(sumSq / (2.0 * static_cast<double>(blocks) * kBlk)));
+        };
+
+        // Load clean dry saw C127 - START - with zero delay and short release, then let board 1 sleep.
+        p24->uiSelectBankProgram(2, 127);
+        runAudioMs(300, nullptr);
+        p24->uiSendSysExParam(virusa::params::SysExPage::PageA, 0x40u, 113u, 0u);  // Delay Mix = 0
+        p24->uiSendSysExParam(virusa::params::SysExPage::PageA, 0x40u, 105u, 0u);  // Chorus Mix = 0
+        p24->uiSendSysExParam(virusa::params::SysExPage::PageA, 0x40u, 40u, 127u); // Cutoff open
+        p24->uiSendSysExParam(virusa::params::SysExPage::PageA, 0x40u, 59u, 0u);   // Amp Attack = 0
+        p24->uiSendSysExParam(virusa::params::SysExPage::PageA, 0x40u, 61u, 127u); // Amp Sustain = 127
+        p24->uiSendSysExParam(virusa::params::SysExPage::PageA, 0x40u, 63u, 16u);  // Amp Release short
+        runAudioMs(350, nullptr);
+        const bool idleAsleep = !p24->isSecondaryBoardActiveForTesting();
+
+        // Single voice routes to board 0 only, keeping board 1 asleep (0% extra CPU, 1-board loudness).
+        const uint64_t steppedBeforeSingle = p24->secondaryBoardSteppedBlocksForTesting();
+        juce::MidiBuffer oneOn, oneOff;
+        oneOn.addEvent(juce::MidiMessage::noteOn(1, 60, static_cast<uint8_t>(100)), 0);
+        oneOff.addEvent(juce::MidiMessage::noteOff(1, 60), 0);
+        const float singleRms = runAudioMs(120, &oneOn);
+        const bool singleCountsOk = (p24->boardLatchedNoteCountForTesting(0) == 1 &&
+                                     p24->boardLatchedNoteCountForTesting(1) == 0 &&
+                                     p24->secondaryBoardSteppedBlocksForTesting() == steppedBeforeSingle);
+        runAudioMs(550, &oneOff);
+        check(idleAsleep && singleCountsOk && singleRms > 0.02f && !p24->isSecondaryBoardActiveForTesting(),
+              "Single voice uses board 0 only while board 1 stays asleep");
+
+        // 24 simultaneous notes distribute 12/12 across boards 0 and 1; releasing board 0 leaves board 1 sounding.
+        juce::MidiBuffer chordOn, b0Off, b1Off;
+        for (int i = 0; i < OpenVirusAProcessor::kTotalPolyphony; ++i) {
+            const int note = 48 + i;
+            chordOn.addEvent(juce::MidiMessage::noteOn(1, note, static_cast<uint8_t>(90)), 0);
+            if ((i & 1) == 0)
+                b0Off.addEvent(juce::MidiMessage::noteOff(1, note), 0);
+            if ((i & 1) != 0)
+                b1Off.addEvent(juce::MidiMessage::noteOff(1, note), 0);
+        }
+        const float chord24Rms = runAudioMs(120, &chordOn);
+        const bool split24Ok = (p24->boardLatchedNoteCountForTesting(0) == 12 &&
+                                p24->boardLatchedNoteCountForTesting(1) == 12 &&
+                                p24->isSecondaryBoardActiveForTesting());
+        runAudioMs(260, &b0Off);
+        const bool b0ReleasedOk = (p24->boardLatchedNoteCountForTesting(0) == 0 &&
+                                   p24->boardLatchedNoteCountForTesting(1) == 12);
+        const float board1OnlyRms = runAudioMs(100, nullptr);
+        runAudioMs(550, &b1Off);
+        float afterReleasePeak = 1.0f;
+        runAudioMs(80, nullptr, &afterReleasePeak);
+        check(split24Ok && chord24Rms > singleRms * 3.0f && b0ReleasedOk && board1OnlyRms > 0.05f &&
+                  p24->boardLatchedNoteCountForTesting(1) == 0 && afterReleasePeak < 1e-4f &&
+                  !p24->isSecondaryBoardActiveForTesting(),
+              "24-voice chord splits 12/12 across both boards, board 1 synthesizes independently, and returns to sleep");
+
+        // Parameter change while board 1 is asleep mirrors to board 1 and matches board 0 single-voice loudness.
+        p24->uiSendSysExParam(virusa::params::SysExPage::PageA, 0x40u, 40u, 8u); // Cutoff very dark
+        runAudioMs(200, nullptr);
+        juce::MidiBuffer pairOn, firstOff, secondOff;
+        pairOn.addEvent(juce::MidiMessage::noteOn(1, 61, static_cast<uint8_t>(100)), 0);
+        pairOn.addEvent(juce::MidiMessage::noteOn(1, 60, static_cast<uint8_t>(100)), 0);
+        firstOff.addEvent(juce::MidiMessage::noteOff(1, 61), 0);
+        secondOff.addEvent(juce::MidiMessage::noteOff(1, 60), 0);
+        runAudioMs(60, &pairOn);
+        runAudioMs(260, &firstOff);
+        const float darkB1Rms = runAudioMs(100, nullptr);
+        runAudioMs(550, &secondOff);
+
+        p24->uiSendSysExParam(virusa::params::SysExPage::PageA, 0x40u, 40u, 127u); // Cutoff bright
+        runAudioMs(200, nullptr);
+        runAudioMs(60, &pairOn);
+        runAudioMs(260, &firstOff);
+        const float brightB1Rms = runAudioMs(100, nullptr);
+        runAudioMs(550, &secondOff);
+        check(brightB1Rms > darkB1Rms * 2.0f && std::abs(brightB1Rms - singleRms) < singleRms * 0.15f,
+              "Parameter edits mirror to sleeping board 1 and single-voice loudness matches board 0");
+
+        // Sustain pedal holds 24 released notes across both boards and releases cleanly when CC 64=0.
+        juce::MidiBuffer susChord, susUp;
+        susChord.addEvent(juce::MidiMessage::controllerEvent(1, 64, 127), 0);
+        for (int i = 0; i < OpenVirusAProcessor::kTotalPolyphony; ++i) {
+            susChord.addEvent(juce::MidiMessage::noteOn(1, 48 + i, static_cast<uint8_t>(90)), 0);
+            susChord.addEvent(juce::MidiMessage::noteOff(1, 48 + i), 1);
+        }
+        susUp.addEvent(juce::MidiMessage::controllerEvent(1, 64, 0), 0);
+        runAudioMs(120, &susChord);
+        const bool susSplitOk = (p24->boardLatchedNoteCountForTesting(0) == 12 &&
+                                 p24->boardLatchedNoteCountForTesting(1) == 12);
+        const float susRms = runAudioMs(80, nullptr);
+        runAudioMs(550, &susUp);
+        float afterSusPeak = 1.0f;
+        runAudioMs(80, nullptr, &afterSusPeak);
+        check(susSplitOk && susRms > 0.05f &&
+                  p24->boardLatchedNoteCountForTesting(0) == 0 && p24->boardLatchedNoteCountForTesting(1) == 0 &&
+                  afterSusPeak < 1e-4f && !p24->isSecondaryBoardActiveForTesting(),
+              "Sustain pedal holds 24 voices across both boards and returns board 1 to sleep on release");
+
+        // Mono mode routes overlapping notes exclusively to board 0 without waking board 1.
+        p24->uiSendSysExParam(virusa::params::SysExPage::PageA, 0x40u, 94u, 1u); // Mono 1
+        runAudioMs(200, nullptr);
+        const uint64_t steppedBeforeMono = p24->secondaryBoardSteppedBlocksForTesting();
+        juce::MidiBuffer monoOn, monoOff;
+        monoOn.addEvent(juce::MidiMessage::noteOn(1, 60, static_cast<uint8_t>(100)), 0);
+        monoOn.addEvent(juce::MidiMessage::noteOn(1, 64, static_cast<uint8_t>(100)), 0);
+        monoOn.addEvent(juce::MidiMessage::noteOn(1, 67, static_cast<uint8_t>(100)), 0);
+        monoOff.addEvent(juce::MidiMessage::noteOff(1, 60), 0);
+        monoOff.addEvent(juce::MidiMessage::noteOff(1, 64), 0);
+        monoOff.addEvent(juce::MidiMessage::noteOff(1, 67), 0);
+        runAudioMs(80, &monoOn);
+        const bool monoOk = (p24->boardLatchedNoteCountForTesting(0) == 3 &&
+                             p24->boardLatchedNoteCountForTesting(1) == 0 &&
+                             p24->secondaryBoardSteppedBlocksForTesting() == steppedBeforeMono);
+        runAudioMs(120, &monoOff);
+        check(monoOk, "Mono mode routes overlapping notes to board 0 only without waking board 1");
     }
 
     // VA-c8..VA-c16 + Wave 2 UI Bug-Bash Regression Suite

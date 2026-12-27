@@ -470,7 +470,7 @@ private:
         page->addAndMakeVisible(mtsLbl);
 
         auto *fwLbl = new juce::Label({},
-            "Voice allocation (12 voices), voice stealing, mono note priority, DAC/DSP character, and master tuning "
+            "Voice allocation (24 voices via 2x12-voice stacked boards), voice stealing, mono note priority, DAC/DSP character, and master tuning "
             "(Global Master Tune, Page C #92) are controlled directly by the emulated Virus A OS 2.80 firmware.");
         fwLbl->setJustificationType(juce::Justification::topLeft);
         fwLbl->setBounds(12, 68, 680, 48);
