@@ -311,8 +311,10 @@ public:
 
     void clearOverride(juce::StringRef id) noexcept
     {
-        if (auto *entry = find(id))
+        if (auto *entry = find(id)) {
             entry->clearOverride();
+            revision_.fetch_add(1, std::memory_order_relaxed);
+        }
     }
 
     void clearPerformance() noexcept

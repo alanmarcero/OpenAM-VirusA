@@ -10,13 +10,182 @@
 #include "VirusAPresets.h"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <memory>
+#include <mutex>
+#include <thread>
+#if defined(__SSE2__) || defined(_M_X64) || (defined(_M_IX86_FP) && _M_IX86_FP >= 2)
+#include <emmintrin.h>
+#endif
 
 namespace {
+
+inline void rtSpinPause() noexcept {
+#if defined(__SSE2__) || defined(_M_X64) || (defined(_M_IX86_FP) && _M_IX86_FP >= 2)
+    _mm_pause();
+#elif defined(__aarch64__) || defined(_M_ARM64)
+    __asm__ volatile("yield" ::: "memory");
+#else
+    std::atomic_signal_fence(std::memory_order_seq_cst);
+#endif
+}
+
+// Refcounted work-stealing helper pool so dual-board renders run concurrently without
+// blocking DLL unload or stalling the host audio thread if the OS delays waking a worker.
+class DualBoardPool {
+public:
+    static DualBoardPool& instance() {
+        static DualBoardPool pool;
+        return pool;
+    }
+
+    void acquire() {
+        std::lock_guard<std::mutex> lk(lifecycleMutex_);
+        if (refCount_++ > 0)
+            return;
+        stop_.store(false, std::memory_order_release);
+        const unsigned hw = std::max(1u, std::thread::hardware_concurrency());
+        numWorkers_ = (hw >= 4u) ? 2 : ((hw >= 2u) ? 1 : 0);
+        for (int i = 0; i < numWorkers_; ++i) {
+            slots_[i].state.store(Slot::kIdle, std::memory_order_relaxed);
+            slots_[i].awake.store(true, std::memory_order_relaxed);
+            workers_[i] = std::make_unique<Worker>(*this, i);
+            if (!workers_[i]->startRealtimeThread(juce::Thread::RealtimeOptions{}.withPriority(10)))
+                workers_[i]->startThread(juce::Thread::Priority::highest);
+        }
+    }
+
+    void release() {
+        std::unique_ptr<Worker> toStop[kMaxWorkers];
+        int count = 0;
+        {
+            std::lock_guard<std::mutex> lk(lifecycleMutex_);
+            if (refCount_ <= 0 || --refCount_ > 0)
+                return;
+            stop_.store(true, std::memory_order_release);
+            count = numWorkers_;
+            numWorkers_ = 0;
+            for (int i = 0; i < count; ++i) {
+                if (workers_[i])
+                    workers_[i]->signalThreadShouldExit();
+                slots_[i].wake.signal();
+                toStop[i] = std::move(workers_[i]);
+            }
+        }
+        for (int i = 0; i < count; ++i) {
+            if (toStop[i])
+                toStop[i]->stopThread(-1);
+        }
+    }
+
+    int tryDispatch(void (*fn)(void*), void* ctx) noexcept {
+        for (int i = 0; i < numWorkers_; ++i) {
+            auto& slot = slots_[i];
+            int expected = Slot::kIdle;
+            if (!slot.state.compare_exchange_strong(expected, Slot::kPreparing,
+                                                    std::memory_order_acquire,
+                                                    std::memory_order_relaxed))
+                continue;
+            slot.fn = fn;
+            slot.ctx = ctx;
+            slot.state.store(Slot::kQueued, std::memory_order_release);
+            if (!slot.awake.load(std::memory_order_acquire))
+                slot.wake.signal();
+            return i;
+        }
+        return -1;
+    }
+
+    void completeOrSteal(int slotIdx, void (*fn)(void*), void* ctx) noexcept {
+        if (slotIdx < 0) {
+            fn(ctx);
+            return;
+        }
+        auto& slot = slots_[slotIdx];
+        int expected = Slot::kQueued;
+        if (slot.state.compare_exchange_strong(expected, Slot::kPreparing,
+                                               std::memory_order_acq_rel,
+                                               std::memory_order_acquire)) {
+            slot.state.store(Slot::kIdle, std::memory_order_release);
+            fn(ctx);
+            return;
+        }
+        while (slot.state.load(std::memory_order_acquire) != Slot::kDone)
+            rtSpinPause();
+        slot.state.store(Slot::kIdle, std::memory_order_release);
+    }
+
+private:
+    static constexpr int kMaxWorkers = 2;
+    struct alignas(64) Slot {
+        enum State : int { kIdle = 0, kPreparing = 1, kQueued = 2, kRunning = 3, kDone = 4 };
+        std::atomic<int> state{ kIdle };
+        std::atomic<bool> awake{ false };
+        void (*fn)(void*) = nullptr;
+        void* ctx = nullptr;
+        juce::WaitableEvent wake{ false };
+    };
+
+    class Worker final : public juce::Thread {
+    public:
+        Worker(DualBoardPool& owner, int idx)
+            : juce::Thread("OpenAM-VirusA-DSP"), owner_(owner), idx_(idx) {}
+        void run() override { owner_.workerLoop(idx_, *this); }
+
+    private:
+        DualBoardPool& owner_;
+        int idx_ = 0;
+    };
+
+    void workerLoop(int idx, juce::Thread& self) {
+        auto& slot = slots_[idx];
+        auto hotUntil = std::chrono::steady_clock::now();
+        while (!stop_.load(std::memory_order_acquire) && !self.threadShouldExit()) {
+            if (slot.state.load(std::memory_order_acquire) == Slot::kQueued) {
+                int expected = Slot::kQueued;
+                if (slot.state.compare_exchange_strong(expected, Slot::kRunning,
+                                                       std::memory_order_acq_rel,
+                                                       std::memory_order_relaxed)) {
+                    slot.fn(slot.ctx);
+                    slot.state.store(Slot::kDone, std::memory_order_release);
+                    hotUntil = std::chrono::steady_clock::now() + std::chrono::milliseconds(4);
+                    continue;
+                }
+            }
+            for (int spin = 0; spin < 128; ++spin) {
+                if (slot.state.load(std::memory_order_relaxed) == Slot::kQueued
+                    || stop_.load(std::memory_order_relaxed))
+                    break;
+                rtSpinPause();
+            }
+            if (slot.state.load(std::memory_order_acquire) == Slot::kQueued
+                || stop_.load(std::memory_order_acquire)
+                || self.threadShouldExit())
+                continue;
+            if (std::chrono::steady_clock::now() < hotUntil)
+                continue;
+            slot.awake.store(false, std::memory_order_seq_cst);
+            if (slot.state.load(std::memory_order_acquire) != Slot::kQueued
+                && !stop_.load(std::memory_order_acquire)
+                && !self.threadShouldExit()) {
+                slot.wake.wait(-1);
+            }
+            slot.awake.store(true, std::memory_order_release);
+            hotUntil = std::chrono::steady_clock::now() + std::chrono::milliseconds(4);
+        }
+    }
+
+    std::mutex lifecycleMutex_;
+    int refCount_ = 0;
+    int numWorkers_ = 0;
+    std::atomic<bool> stop_{ false };
+    Slot slots_[kMaxWorkers];
+    std::unique_ptr<Worker> workers_[kMaxWorkers];
+};
 
 using namespace virusa::params;
 
@@ -519,6 +688,9 @@ OpenVirusAProcessor::OpenVirusAProcessor()
                          .withOutput("OUT 3", juce::AudioChannelSet::stereo(), false)
                          .withInput("EXT IN", juce::AudioChannelSet::stereo(), false)),
       apvts_(*this, nullptr, "PARAMS", createParameterLayout()) {
+    DualBoardPool::instance().acquire();
+    for (auto* p : getParameters())
+        p->addListener(&paramDirtyListener_);
     (void)suite::StandaloneAudioBridge::instance();
     for (auto& a : switchDownAtomic_)
         a.store(false, std::memory_order_relaxed);
@@ -599,6 +771,9 @@ OpenVirusAProcessor::OpenVirusAProcessor()
 OpenVirusAProcessor::~OpenVirusAProcessor() {
     stopTimer();
     lastSession_.shutdown();
+    for (auto* p : getParameters())
+        p->removeListener(&paramDirtyListener_);
+    DualBoardPool::instance().release();
 }
 
 void OpenVirusAProcessor::prepareToPlay(double sampleRate, int samplesPerBlock) {
@@ -748,6 +923,9 @@ void OpenVirusAProcessor::resetModeAndEditStateLocked() noexcept {
     lastAppliedEditSeq_ = curEditSeq;
     editSettleActive_ = false;
     editSettleSamples_ = 0;
+    lastScannedParamDirtySeq_ = 0;
+    lastScannedCcRev_ = 0xFFFFFFFFu;
+    cachedMultiPreviewProg_ = -1;
 }
 
 OpenVirusAProcessor::UiSnapshotPod OpenVirusAProcessor::getUiSnapshot() const {
@@ -804,6 +982,12 @@ void OpenVirusAProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::M
 
     const auto rt = rtSettings_.copyLatest();
     std::unique_lock<std::mutex> lk(boardMutex_, std::try_to_lock);
+    if (!lk.owns_lock() && !boardSwapBusy_.load(std::memory_order_relaxed)) {
+        for (int spin = 0; spin < 512 && !lk.owns_lock(); ++spin) {
+            rtSpinPause();
+            (void)lk.try_lock();
+        }
+    }
     if (!lk.owns_lock()) {
         // Keep MIDI for the next locked block so a note-off is never lost.
         buffer.clear();
@@ -954,47 +1138,105 @@ void OpenVirusAProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::M
         if (!stepBoard2)
             board2ClockPlaying_ = false;
 
+        const bool hasOut2 = (dst2L != nullptr || dst2R != nullptr);
+        const bool hasOut3 = (dst3L != nullptr || dst3R != nullptr);
         float b0BlkPeak = 0.0f;
         float b2BlkPeak = 0.0f;
         int offset = 0;
         while (offset < numSamples) {
             const int chunk = std::min(numSamples - offset, scratchCap);
             float* c1L = dst1L + offset;
-            float* c1R = (dst1R != nullptr) ? (dst1R + offset) : monoScratchR_.data();
-            float* c2L = (dst2L != nullptr) ? (dst2L + offset) : auxScratchL2_.data();
-            float* c2R = (dst2R != nullptr) ? (dst2R + offset) : auxScratchR2_.data();
-            float* c3L = (dst3L != nullptr) ? (dst3L + offset) : auxScratchL3_.data();
-            float* c3R = (dst3R != nullptr) ? (dst3R + offset) : auxScratchR3_.data();
+            float* c1R = monoScratchR_.data();
+            if (dst1R != nullptr)
+                c1R = dst1R + offset;
+            float* c2L = nullptr;
+            if (dst2L != nullptr)
+                c2L = dst2L + offset;
+            if (dst2L == nullptr && hasOut2)
+                c2L = auxScratchL2_.data();
+            float* c2R = nullptr;
+            if (dst2R != nullptr)
+                c2R = dst2R + offset;
+            if (dst2R == nullptr && hasOut2)
+                c2R = auxScratchR2_.data();
+            float* c3L = nullptr;
+            if (dst3L != nullptr)
+                c3L = dst3L + offset;
+            if (dst3L == nullptr && hasOut3)
+                c3L = auxScratchL3_.data();
+            float* c3R = nullptr;
+            if (dst3R != nullptr)
+                c3R = dst3R + offset;
+            if (dst3R == nullptr && hasOut3)
+                c3R = auxScratchR3_.data();
             const float* ciL = (srcInL != nullptr) ? (srcInL + offset) : nullptr;
             const float* ciR = (srcInR != nullptr) ? (srcInR + offset) : nullptr;
 
-            board_.renderHostBlock(c1L, c1R, c2L, c2R, c3L, c3R, ciL, ciR, chunk);
-            for (int i = 0; i < chunk; ++i) {
-                const float p = std::max({ std::abs(c1L[i]), std::abs(c1R[i]),
-                                           std::abs(c2L[i]), std::abs(c2R[i]),
-                                           std::abs(c3L[i]), std::abs(c3R[i]) });
-                b0BlkPeak = std::max(b0BlkPeak, p);
+            float* b2L1 = board2ScratchL1_.data();
+            float* b2R1 = board2ScratchR1_.data();
+            float* b2L2 = nullptr;
+            float* b2R2 = nullptr;
+            if (hasOut2) {
+                b2L2 = board2ScratchL2_.data();
+                b2R2 = board2ScratchR2_.data();
+            }
+            float* b2L3 = nullptr;
+            float* b2R3 = nullptr;
+            if (hasOut3) {
+                b2L3 = board2ScratchL3_.data();
+                b2R3 = board2ScratchR3_.data();
             }
 
+            if (!stepBoard2) {
+                board_.renderHostBlock(c1L, c1R, c2L, c2R, c3L, c3R, ciL, ciR, chunk);
+            }
             if (stepBoard2) {
-                float* b2L1 = board2ScratchL1_.data();
-                float* b2R1 = board2ScratchR1_.data();
-                float* b2L2 = board2ScratchL2_.data();
-                float* b2R2 = board2ScratchR2_.data();
-                float* b2L3 = board2ScratchL3_.data();
-                float* b2R3 = board2ScratchR3_.data();
                 // EXT IN feeds primary board only so static/thru external input never doubles in level.
-                board2_.renderHostBlock(b2L1, b2R1, b2L2, b2R2, b2L3, b2R3, nullptr, nullptr, chunk);
-                if (board2AudioActive) {
-                    for (int i = 0; i < chunk; ++i) {
-                        const float p = std::max({ std::abs(b2L1[i]), std::abs(b2R1[i]),
-                                                   std::abs(b2L2[i]), std::abs(b2R2[i]),
-                                                   std::abs(b2L3[i]), std::abs(b2R3[i]) });
-                        b2BlkPeak = std::max(b2BlkPeak, p);
-                        c1L[i] += b2L1[i];
-                        c1R[i] += b2R1[i];
+                struct Board2Job {
+                    virusa::VirusABoard* board;
+                    float* o1L; float* o1R;
+                    float* o2L; float* o2R;
+                    float* o3L; float* o3R;
+                    int frames;
+                } job{ &board2_, b2L1, b2R1, b2L2, b2R2, b2L3, b2R3, chunk };
+                const auto runB2 = [](void* p) noexcept {
+                    auto* j = static_cast<Board2Job*>(p);
+                    j->board->renderHostBlock(j->o1L, j->o1R, j->o2L, j->o2R, j->o3L, j->o3R, nullptr, nullptr, j->frames);
+                };
+                const int workerSlot = (chunk >= 16) ? DualBoardPool::instance().tryDispatch(runB2, &job) : -1;
+                board_.renderHostBlock(c1L, c1R, c2L, c2R, c3L, c3R, ciL, ciR, chunk);
+                DualBoardPool::instance().completeOrSteal(workerSlot, runB2, &job);
+            }
+
+            constexpr float kRawDacScale = 1.0f / 8388608.0f;
+            b0BlkPeak = std::max({ b0BlkPeak,
+                                   std::abs(static_cast<float>(board_.dsp.essi0.out2[0])) * kRawDacScale,
+                                   std::abs(static_cast<float>(board_.dsp.essi0.out2[1])) * kRawDacScale,
+                                   std::abs(static_cast<float>(board_.dsp.essi0.out3[0])) * kRawDacScale,
+                                   std::abs(static_cast<float>(board_.dsp.essi0.out3[1])) * kRawDacScale });
+            for (int i = 0; i < chunk; ++i) {
+                b0BlkPeak = std::max({ b0BlkPeak, std::abs(c1L[i]), std::abs(c1R[i]) });
+                if (hasOut2) b0BlkPeak = std::max({ b0BlkPeak, std::abs(c2L[i]), std::abs(c2R[i]) });
+                if (hasOut3) b0BlkPeak = std::max({ b0BlkPeak, std::abs(c3L[i]), std::abs(c3R[i]) });
+            }
+
+            if (stepBoard2 && board2AudioActive) {
+                b2BlkPeak = std::max({ b2BlkPeak,
+                                       std::abs(static_cast<float>(board2_.dsp.essi0.out2[0])) * kRawDacScale,
+                                       std::abs(static_cast<float>(board2_.dsp.essi0.out2[1])) * kRawDacScale,
+                                       std::abs(static_cast<float>(board2_.dsp.essi0.out3[0])) * kRawDacScale,
+                                       std::abs(static_cast<float>(board2_.dsp.essi0.out3[1])) * kRawDacScale });
+                for (int i = 0; i < chunk; ++i) {
+                    b2BlkPeak = std::max({ b2BlkPeak, std::abs(b2L1[i]), std::abs(b2R1[i]) });
+                    c1L[i] += b2L1[i];
+                    c1R[i] += b2R1[i];
+                    if (hasOut2) {
+                        b2BlkPeak = std::max({ b2BlkPeak, std::abs(b2L2[i]), std::abs(b2R2[i]) });
                         c2L[i] += b2L2[i];
                         c2R[i] += b2R2[i];
+                    }
+                    if (hasOut3) {
+                        b2BlkPeak = std::max({ b2BlkPeak, std::abs(b2L3[i]), std::abs(b2R3[i]) });
                         c3L[i] += b2L3[i];
                         c3R[i] += b2R3[i];
                     }
@@ -1029,11 +1271,17 @@ void OpenVirusAProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce::M
                 auxDelay3_.process(dst3L != nullptr ? c3L : nullptr,
                                    dst3R != nullptr ? c3R : nullptr, chunk);
             }
-            for (int i = 0; i < chunk; ++i) {
-                blkP2L = std::max(blkP2L, std::abs(c2L[i]));
-                blkP2R = std::max(blkP2R, std::abs(c2R[i]));
-                blkP3L = std::max(blkP3L, std::abs(c3L[i]));
-                blkP3R = std::max(blkP3R, std::abs(c3R[i]));
+            if (hasOut2) {
+                for (int i = 0; i < chunk; ++i) {
+                    if (dst2L != nullptr) blkP2L = std::max(blkP2L, std::abs(c2L[i]));
+                    if (dst2R != nullptr) blkP2R = std::max(blkP2R, std::abs(c2R[i]));
+                }
+            }
+            if (hasOut3) {
+                for (int i = 0; i < chunk; ++i) {
+                    if (dst3L != nullptr) blkP3L = std::max(blkP3L, std::abs(c3L[i]));
+                    if (dst3R != nullptr) blkP3R = std::max(blkP3R, std::abs(c3R[i]));
+                }
             }
 
             // Tap post-limiter stereo audio and capture scope before metronome and mono folddown.
@@ -1835,6 +2083,10 @@ void OpenVirusAProcessor::syncApvtsToBoardLocked(int numSamples) {
 
     const uint64_t observedGen = lastObservedSyncGen_.load(std::memory_order_relaxed);
     const bool syncChanged = (gen0 != observedGen);
+    const uint64_t dirtyNow = paramDirtySeq_.load(std::memory_order_relaxed);
+    const uint32_t ccRevNow = midiCc_.revision();
+    if (!syncChanged && dirtyNow == lastScannedParamDirtySeq_ && ccRevNow == lastScannedCcRev_)
+        return;
     std::array<int, kNumKnobParams> knobVals{};
     std::array<int, kNumDeepParams> deepVals{};
     std::array<int, kNumCtrlParams> ctrlVals{};
@@ -1931,6 +2183,8 @@ void OpenVirusAProcessor::syncApvtsToBoardLocked(int numSamples) {
     }
 
     paramPaceSamples_ = static_cast<int>(static_cast<double>(board_.mcu.pendingRxCount() - queuedBefore) * hostSampleRate_ / 3125.0);
+    lastScannedParamDirtySeq_ = dirtyNow;
+    lastScannedCcRev_ = ccRevNow;
     if (syncChanged)
         lastObservedSyncGen_.store(gen0, std::memory_order_release);
 }
@@ -2153,21 +2407,26 @@ void OpenVirusAProcessor::publishSnapshotLocked() {
         }
     } else if (board_.nvram.size() >= 0x20000u) {
         dst.hasMultiParts = true;
-        const uint8_t* multi = board_.nvram.data() + 0x08000u + size_t(curProg) * 256u;
-        for (size_t p = 0; p < 16u; ++p) {
-            dst.multiPartVol[p] = multi[144u + p] & 0x7Fu;
-            const uint8_t pBank = multi[32u + p] & 0x03u;
-            const uint8_t pProg = multi[48u + p] & 0x7Fu;
-            uint8_t pan = 64u;
-            const size_t sOff = static_cast<size_t>(pProg) * 256u + 10u;
-            if (pBank < 2u) {
-                pan = board_.nvram[0x10000u + static_cast<size_t>(pBank) * 0x8000u + sOff] & 0x7Fu;
-            } else if (board_.rom.valid && board_.rom.flash.size() >= 0x40000u) {
-                const size_t romBase = (pBank == 2u) ? 0x30000u : 0x38000u;
-                pan = board_.rom.flash[romBase + sOff] & 0x7Fu;
+        if (curProg != cachedMultiPreviewProg_) {
+            cachedMultiPreviewProg_ = curProg;
+            const uint8_t* multi = board_.nvram.data() + 0x08000u + size_t(curProg) * 256u;
+            for (size_t p = 0; p < 16u; ++p) {
+                cachedMultiVol_[p] = multi[144u + p] & 0x7Fu;
+                const uint8_t pBank = multi[32u + p] & 0x03u;
+                const uint8_t pProg = multi[48u + p] & 0x7Fu;
+                uint8_t pan = 64u;
+                const size_t sOff = static_cast<size_t>(pProg) * 256u + 10u;
+                if (pBank < 2u)
+                    pan = board_.nvram[0x10000u + static_cast<size_t>(pBank) * 0x8000u + sOff] & 0x7Fu;
+                if (pBank >= 2u && board_.rom.valid && board_.rom.flash.size() >= 0x40000u) {
+                    const size_t romBase = (pBank == 2u) ? 0x30000u : 0x38000u;
+                    pan = board_.rom.flash[romBase + sOff] & 0x7Fu;
+                }
+                cachedMultiPan_[p] = pan;
             }
-            dst.multiPartPan[p] = pan;
         }
+        std::memcpy(dst.multiPartVol, cachedMultiVol_.data(), 16u);
+        std::memcpy(dst.multiPartPan, cachedMultiPan_.data(), 16u);
     } else {
         dst.hasMultiParts = false;
     }
@@ -2527,6 +2786,34 @@ void OpenVirusAProcessor::saveRomPathConfig(const juce::String& path) const {
     (void)writeBytesAtomicSafe(getRomConfigFile(), path.toRawUTF8(), path.getNumBytesAsUTF8());
 }
 
+void OpenVirusAProcessor::refreshBankNameCacheLocked() noexcept {
+    const juce::SpinLock::ScopedLockType sl(bankNamesLock_);
+    if (!board_.rom.valid) {
+        bankNamesValid_ = false;
+        return;
+    }
+    const auto copyName = [](std::array<char, 11>& dst, const uint8_t* src) noexcept {
+        for (size_t i = 0; i < 10u; ++i) {
+            const uint8_t ch = src[i];
+            dst[i] = (ch >= 0x20u && ch <= 0x7Eu) ? static_cast<char>(ch) : ' ';
+        }
+        dst[10] = '\0';
+    };
+    for (size_t p = 0; p < 128u; ++p) {
+        if (board_.nvram.size() >= 0x18000u)
+            copyName(cachedBankNames_[0][p], board_.nvram.data() + 0x10000u + p * 256u + 240u);
+        if (board_.nvram.size() >= 0x20000u)
+            copyName(cachedBankNames_[1][p], board_.nvram.data() + 0x18000u + p * 256u + 240u);
+        if (board_.rom.flash.size() >= 0x58000u)
+            copyName(cachedBankNames_[2][p], board_.rom.flash.data() + 0x50000u + p * 256u + 240u);
+        if (board_.rom.flash.size() >= 0x60000u)
+            copyName(cachedBankNames_[3][p], board_.rom.flash.data() + 0x58000u + p * 256u + 240u);
+        if (board_.nvram.size() >= 0x10000u)
+            copyName(cachedBankNames_[4][p], board_.nvram.data() + 0x08000u + p * 256u + 4u);
+    }
+    bankNamesValid_ = true;
+}
+
 void OpenVirusAProcessor::swapBoardLocked(const virusa::VirusABoard& next, const char* romLabel) {
     board_.copyStateFrom(next);
     board_.setHostSampleRate(hostSampleRate_);
@@ -2538,6 +2825,7 @@ void OpenVirusAProcessor::swapBoardLocked(const virusa::VirusABoard& next, const
     lastTurboMidi_ = extSettings_.rt.turboMidi;
     resetVoiceRoutingLocked();
     resetModeAndEditStateLocked();
+    refreshBankNameCacheLocked();
     if (romLabel != nullptr)
         copyCString(romLabelBuf_, romLabel);
     publishSnapshotLocked();
@@ -2549,10 +2837,12 @@ bool OpenVirusAProcessor::installBootedBoard(const virusa::VirusABoard& booted,
                                              bool persistPath) {
     if (!booted.rom.valid)
         return false;
+    boardSwapBusy_.store(true, std::memory_order_release);
     {
         std::lock_guard<std::mutex> lk(boardMutex_);
         swapBoardLocked(booted, label.toRawUTF8());
     }
+    boardSwapBusy_.store(false, std::memory_order_release);
     loadedRomPath_ = path;
     loadedRomLabel_ = label;
     loadedRomSha256_ = booted.rom.sha256Hex;
@@ -2674,20 +2964,10 @@ void OpenVirusAProcessor::setCurrentProgram(int index) {
 const juce::String OpenVirusAProcessor::getProgramName(int index) {
     const int prog = std::clamp(index, 0, 127);
     const int bank = std::clamp(currentBank.load(std::memory_order_relaxed), 0, 4);
-    std::lock_guard<std::mutex> lk(boardMutex_);
-    if (!board_.rom.valid)
+    const juce::SpinLock::ScopedLockType sl(bankNamesLock_);
+    if (!bankNamesValid_)
         return "Init " + juce::String(prog);
-    if (bank == 0 && board_.nvram.size() >= 0x18000)
-        return extractAsciiName(board_.nvram.data() + 0x10000 + size_t(prog) * 256 + 240, 10);
-    if (bank == 1 && board_.nvram.size() >= 0x20000)
-        return extractAsciiName(board_.nvram.data() + 0x18000 + size_t(prog) * 256 + 240, 10);
-    if (bank == 2 && board_.rom.flash.size() >= 0x58000)
-        return extractAsciiName(board_.rom.flash.data() + 0x50000 + size_t(prog) * 256 + 240, 10);
-    if (bank == 3 && board_.rom.flash.size() >= 0x60000)
-        return extractAsciiName(board_.rom.flash.data() + 0x58000 + size_t(prog) * 256 + 240, 10);
-    if (bank == 4 && board_.nvram.size() >= 0x10000)
-        return extractAsciiName(board_.nvram.data() + 0x08000 + size_t(prog) * 256 + 4, 10);
-    return "Program " + juce::String(prog);
+    return extractAsciiName(reinterpret_cast<const uint8_t*>(cachedBankNames_[static_cast<size_t>(bank)][static_cast<size_t>(prog)].data()), 10);
 }
 
 void OpenVirusAProcessor::changeProgramName(int index, const juce::String& newName) {
@@ -2702,6 +2982,7 @@ void OpenVirusAProcessor::changeProgramName(int index, const juce::String& newNa
             writeAsciiName(board_.nvram.data() + base, 10, newName);
         if (base + 10 <= board2_.nvram.size())
             writeAsciiName(board2_.nvram.data() + base, 10, newName);
+        refreshBankNameCacheLocked();
     }
     rebuildPatchManagerBanks();
 }
@@ -2792,12 +3073,20 @@ void OpenVirusAProcessor::getStateInformation(juce::MemoryBlock& destData) {
     if (auto abXml = abSlots_.toXml())
         root->addChildElement(abXml.release());
 
-    std::vector<uint8_t> nvramBlob;
+    constexpr size_t kTotalNvramBytes = virusa::VirusABoard::kNvramSize + virusa::VirusABoard::kSysRamSize;
+    std::vector<uint8_t> nvramBlob(kTotalNvramBytes);
+    bool hasNvram = false;
     {
         std::lock_guard<std::mutex> lk(boardMutex_);
-        nvramBlob = board_.captureNvramState();
+        if (board_.nvram.size() == virusa::VirusABoard::kNvramSize
+            && board_.sysRam.size() == virusa::VirusABoard::kSysRamSize) {
+            std::memcpy(nvramBlob.data(), board_.nvram.data(), virusa::VirusABoard::kNvramSize);
+            std::memcpy(nvramBlob.data() + virusa::VirusABoard::kNvramSize,
+                        board_.sysRam.data(), virusa::VirusABoard::kSysRamSize);
+            hasNvram = true;
+        }
     }
-    if (!nvramBlob.empty()) {
+    if (hasNvram) {
         juce::MemoryBlock mb(nvramBlob.data(), nvramBlob.size());
         root->setAttribute("nvramBase64", mb.toBase64Encoding());
     }
@@ -2857,8 +3146,12 @@ void OpenVirusAProcessor::setStateInformation(const void* data, int sizeInBytes)
                 if (needsReboot) {
                     if (auto fresh = bootBoardWithNvram(romCopy, mb.getData(), mb.getSize(),
                                                         sr, extSettings_.rt.turboMidi)) {
-                        std::lock_guard<std::mutex> lk(boardMutex_);
-                        swapBoardLocked(*fresh);
+                        boardSwapBusy_.store(true, std::memory_order_release);
+                        {
+                            std::lock_guard<std::mutex> lk(boardMutex_);
+                            swapBoardLocked(*fresh);
+                        }
+                        boardSwapBusy_.store(false, std::memory_order_release);
                     }
                 }
             }
@@ -2987,6 +3280,8 @@ bool OpenVirusAProcessor::importSysexFromFile(const juce::File& file) {
                 if (w.offset + 256 <= board2_.nvram.size())
                     std::memcpy(board2_.nvram.data() + w.offset, w.patch.data(), 256);
             }
+            cachedMultiPreviewProg_ = -1;
+            refreshBankNameCacheLocked();
         }
         rebuildPatchManagerBanks();
     }
@@ -3106,10 +3401,12 @@ bool OpenVirusAProcessor::importNvramBackup(const juce::File& file) {
         setToastMessage(loadFailed ? "Invalid NVRAM backup" : "Failed to boot restored NVRAM");
         return false;
     }
+    boardSwapBusy_.store(true, std::memory_order_release);
     {
         std::lock_guard<std::mutex> lk(boardMutex_);
         swapBoardLocked(*fresh);
     }
+    boardSwapBusy_.store(false, std::memory_order_release);
     syncBoardToApvtsMessageThread(true);
     rebuildPatchManagerBanks();
     lastSavedBlock_ = captureSingleEditBlock();

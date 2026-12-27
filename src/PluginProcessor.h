@@ -341,9 +341,14 @@ private:
     juce::MemoryBlock captureSingleEditBlock() const;
     void applySingleEditBlock(const juce::MemoryBlock& mb, bool preserveLocked);
     void refreshLockedParamMask();
+    void refreshBankNameCacheLocked() noexcept;
     uint32_t lastLockedMaskRev_ = 0xFFFFFFFFu;
 
     mutable std::mutex boardMutex_;
+    std::atomic<bool> boardSwapBusy_{ false };
+    mutable juce::SpinLock bankNamesLock_;
+    std::array<std::array<std::array<char, 11>, 128>, 5> cachedBankNames_{};
+    bool bankNamesValid_ = false;
     virusa::VirusABoard board_;
     virusa::VirusABoard board2_;
 
@@ -489,6 +494,21 @@ private:
     std::mutex apvtsSyncMutex_; // Message thread only (never acquired on audio thread).
     std::atomic<uint64_t> apvtsSyncGen_{ 0 };
     std::atomic<uint64_t> lastObservedSyncGen_{ 0 };
+    struct ParamDirtyListener final : juce::AudioProcessorParameter::Listener {
+        explicit ParamDirtyListener(std::atomic<uint64_t>& seq) noexcept : seq_(seq) {}
+        void parameterValueChanged(int, float) override {
+            seq_.fetch_add(1, std::memory_order_relaxed);
+        }
+        void parameterGestureChanged(int, bool) override {}
+        std::atomic<uint64_t>& seq_;
+    };
+    std::atomic<uint64_t> paramDirtySeq_{ 1 };
+    ParamDirtyListener paramDirtyListener_{ paramDirtySeq_ };
+    uint64_t lastScannedParamDirtySeq_ = 0;
+    uint32_t lastScannedCcRev_ = 0xFFFFFFFFu;
+    int cachedMultiPreviewProg_ = -1;
+    std::array<uint8_t, 16> cachedMultiVol_{};
+    std::array<uint8_t, 16> cachedMultiPan_{};
     std::array<uint8_t, 256> lastBoardEdit_{};
     std::array<uint8_t, 128> lastBoardGlobal_{};
     uint8_t lastBoardPart0OutSel_ = 1;

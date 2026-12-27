@@ -31,6 +31,11 @@ public:
 
     void setCodeBus(CodeReadFn r) { codeRead_ = std::move(r); }
     void setXDataBus(XDataReadFn r, XDataWriteFn w) { xRead_ = std::move(r); xWrite_ = std::move(w); }
+    void setFastMemory(const uint8_t* flash512k, uint8_t* sysRam32k, uint8_t* nvram128k) noexcept {
+        fastFlash_ = flash512k;
+        fastSysRam_ = sysRam32k;
+        fastNvram_ = nvram128k;
+    }
     void setPort1Callbacks(PortReadFn r, PortWriteFn w) { p1Read_ = std::move(r); p1Write_ = std::move(w); }
     void setPort3Callbacks(PortReadFn r, PortWriteFn w) { p3Read_ = std::move(r); p3Write_ = std::move(w); }
     void setPort4Callbacks(PortReadFn r, PortWriteFn w) { p4Read_ = std::move(r); p4Write_ = std::move(w); }
@@ -107,6 +112,9 @@ private:
     CodeReadFn codeRead_;
     XDataReadFn xRead_;
     XDataWriteFn xWrite_;
+    const uint8_t* fastFlash_ = nullptr;
+    uint8_t* fastSysRam_ = nullptr;
+    uint8_t* fastNvram_ = nullptr;
     PortReadFn p1Read_;
     PortWriteFn p1Write_;
     PortReadFn p3Read_;
@@ -134,7 +142,37 @@ private:
     size_t rxHead_ = 0;
     size_t rxTail_ = 0;
 
-    uint8_t codeByte(uint16_t addr) const { return codeRead_ ? codeRead_(addr) : 0xFF; }
+    uint8_t codeByte(uint16_t addr) const {
+        if (fastFlash_ != nullptr) {
+            if (addr < 0x8000u)
+                return fastFlash_[addr];
+            const uint32_t sector = (P5 >> 4) & 0x0Fu;
+            return fastFlash_[sector * 0x8000u + (addr & 0x7FFFu)];
+        }
+        return codeRead_ ? codeRead_(addr) : 0xFF;
+    }
+    uint8_t readXData(uint16_t addr) {
+        if (fastSysRam_ != nullptr && !((addr & 0xFFF8u) == 0x0400u && (P3 & 0x08u) == 0u)) {
+            if (addr < 0x8000u)
+                return fastSysRam_[addr];
+            const uint32_t bank = (P5 >> 4) & 3u;
+            return fastNvram_[bank * 0x8000u + (addr & 0x7FFFu)];
+        }
+        return xRead_ ? xRead_(addr) : 0xFF;
+    }
+    void writeXData(uint16_t addr, uint8_t val) {
+        if (fastSysRam_ != nullptr && !((addr & 0xFFF8u) == 0x0400u && (P3 & 0x08u) == 0u)) {
+            if (addr < 0x8000u) {
+                fastSysRam_[addr] = val;
+                return;
+            }
+            const uint32_t bank = (P5 >> 4) & 3u;
+            fastNvram_[bank * 0x8000u + (addr & 0x7FFFu)] = val;
+            return;
+        }
+        if (xWrite_)
+            xWrite_(addr, val);
+    }
     uint8_t fetch() { return codeByte(PC++); }
 
     uint8_t regIdx(int r) const { return static_cast<uint8_t>((PSW & 0x18u) | (r & 7)); }

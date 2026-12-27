@@ -7,6 +7,10 @@
 #include <cmath>
 #include <cstring>
 #include <mutex>
+#if defined(__SSE2__) || defined(_M_X64) || (defined(_M_IX86_FP) && _M_IX86_FP >= 2)
+#include <emmintrin.h>
+#define VA_HAS_SSE2 1
+#endif
 
 namespace virusa {
 
@@ -125,11 +129,32 @@ float VirusABoard::PolyphaseFir::eval(const float* histAtPos, float frac01) cons
     const float f = std::clamp(frac01, 0.0f, 1.0f) * static_cast<float>(kPhases);
     const int p0 = std::min(kPhases - 1, static_cast<int>(f));
     const float alpha = f - static_cast<float>(p0);
-    const float* r0 = table.data() + static_cast<size_t>(p0) * static_cast<size_t>(taps);
-    const float* r1 = r0 + static_cast<size_t>(taps);
+    const float* __restrict const r0 = table.data() + static_cast<size_t>(p0) * static_cast<size_t>(taps);
+    const float* __restrict const r1 = r0 + static_cast<size_t>(taps);
     float acc0 = 0.0f;
     float acc1 = 0.0f;
-    for (int k = 0; k < taps; ++k) {
+    int k = 0;
+#if defined(VA_HAS_SSE2)
+    __m128 v0a = _mm_setzero_ps();
+    __m128 v0b = _mm_setzero_ps();
+    __m128 v1a = _mm_setzero_ps();
+    __m128 v1b = _mm_setzero_ps();
+    for (; k + 8 <= taps; k += 8) {
+        const __m128 sA = _mm_loadu_ps(histAtPos + k);
+        const __m128 sB = _mm_loadu_ps(histAtPos + k + 4);
+        v0a = _mm_add_ps(v0a, _mm_mul_ps(_mm_loadu_ps(r0 + k), sA));
+        v0b = _mm_add_ps(v0b, _mm_mul_ps(_mm_loadu_ps(r0 + k + 4), sB));
+        v1a = _mm_add_ps(v1a, _mm_mul_ps(_mm_loadu_ps(r1 + k), sA));
+        v1b = _mm_add_ps(v1b, _mm_mul_ps(_mm_loadu_ps(r1 + k + 4), sB));
+    }
+    const __m128 s0 = _mm_add_ps(v0a, v0b);
+    const __m128 s1 = _mm_add_ps(v1a, v1b);
+    const __m128 sh0 = _mm_add_ps(s0, _mm_movehl_ps(s0, s0));
+    const __m128 sh1 = _mm_add_ps(s1, _mm_movehl_ps(s1, s1));
+    acc0 = _mm_cvtss_f32(_mm_add_ss(sh0, _mm_shuffle_ps(sh0, sh0, 1)));
+    acc1 = _mm_cvtss_f32(_mm_add_ss(sh1, _mm_shuffle_ps(sh1, sh1, 1)));
+#endif
+    for (; k < taps; ++k) {
         const float s = histAtPos[k];
         acc0 += r0[k] * s;
         acc1 += r1[k] * s;
@@ -252,6 +277,16 @@ void VirusABoard::wireCallbacks() {
         if (midiOutFn_)
             midiOutFn_(byte);
     });
+    const uint8_t* flashPtr = nullptr;
+    if (rom.valid && rom.flash.size() == VirusARomImage::kFlashSize)
+        flashPtr = rom.flash.data();
+    uint8_t* sysPtr = nullptr;
+    if (sysRam.size() >= kSysRamSize)
+        sysPtr = sysRam.data();
+    uint8_t* nvPtr = nullptr;
+    if (nvram.size() >= kNvramSize)
+        nvPtr = nvram.data();
+    mcu.setFastMemory(flashPtr, sysPtr, nvPtr);
 }
 
 void VirusABoard::handleLcdPortWrite(uint8_t val) {
@@ -402,6 +437,16 @@ void VirusABoard::reset(bool preserveNvram) {
     outHist_.clear();
     extHist_.clear();
     booted_ = false;
+    const uint8_t* flashPtr = nullptr;
+    if (rom.valid && rom.flash.size() == VirusARomImage::kFlashSize)
+        flashPtr = rom.flash.data();
+    uint8_t* sysPtr = nullptr;
+    if (sysRam.size() >= kSysRamSize)
+        sysPtr = sysRam.data();
+    uint8_t* nvPtr = nullptr;
+    if (nvram.size() >= kNvramSize)
+        nvPtr = nvram.data();
+    mcu.setFastMemory(flashPtr, sysPtr, nvPtr);
 }
 
 void VirusABoard::setHostSampleRate(double sampleRate) {

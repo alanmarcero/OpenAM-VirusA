@@ -1,5 +1,8 @@
 # OpenAM-VirusA changes
 
+## 1.0.9
+- Accelerated `DSP56303` and `80C535` real-time DAW throughput on Windows (`preserve_most` cold helpers on x64/ARM64, in-object memory arrays, `OMR.DE` sine/companding ROM overlay, fast linear dual-parallel AGU, direct `80C535` fast-memory reads/writes, SSE2 polyphase resampler, `DualBoardPool` dual-board worker, dirty-driven parameter sync, skipped disabled aux-bus resampling, and lock-free `getProgramName`).
+
 ## 1.0.8
 - Added a 20 px bottom footer bar across all editor views (Hero, Deep Edit, and Silicon Inspector) showing the plugin version (`v1.0.8`) in the bottom-right corner clear of the 18x18 resize grip, piano keys, wood cheeks, and drawer controls.
 

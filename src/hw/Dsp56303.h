@@ -6,7 +6,7 @@
 #include <cstdint>
 #include <vector>
 
-#if defined(__clang__) && (defined(__x86_64__) || defined(__aarch64__)) && defined(__has_attribute)
+#if defined(__clang__) && (defined(__x86_64__) || defined(_M_X64) || defined(__aarch64__) || defined(_M_ARM64)) && defined(__has_attribute)
 #if __has_attribute(preserve_most)
 #define VA_COLD_ABI __attribute__((noinline, cold, preserve_most))
 #endif
@@ -110,9 +110,9 @@ public:
     bool     halted  = false; // WAIT state until interrupt
 
     // Memory spaces
-    std::vector<uint32_t> pInt;
-    std::vector<uint32_t> xInt;
-    std::vector<uint32_t> yInt;
+    std::array<uint32_t, kIntPSize> pInt{};
+    std::array<uint32_t, kIntXYSize> xInt{};
+    std::array<uint32_t, kIntXYSize> yInt{};
     std::vector<uint32_t> extRam; // Unified 128K external SRAM ($020000..$03FFFF)
     std::array<uint32_t, 256> sineRom{};   // Y:$0100..$01FF when OMR.DE=1
     std::array<uint32_t, 256> compandRom{}; // X:$0100..$01FF (mu-law + A-law) when OMR.DE=1
@@ -351,11 +351,8 @@ private:
 
     inline uint32_t fastReadX(uint32_t addr) {
         addr &= kMask24;
-        if (addr < kIntXYSize) {
-            if ((omr & 0x04u) && addr >= 0x0100u && addr <= 0x01FFu)
-                return compandRom[addr - 0x0100u];
+        if (addr < kIntXYSize)
             return xInt[addr];
-        }
         if (addr >= kExtBase && addr < kExtBase + kExtSize)
             return extRam[addr - kExtBase];
         if (addr >= 0xFFFF80u)
@@ -367,6 +364,10 @@ private:
         addr &= kMask24;
         val &= kMask24;
         if (addr < kIntXYSize) {
+            if (VA_UNLIKELY(dataRomMapped_ && (addr - 0x0100u) < 0x0100u)) {
+                xLowShadow_[addr - 0x0100u] = val;
+                return;
+            }
             xInt[addr] = val;
             return;
         }
@@ -382,11 +383,8 @@ private:
 
     inline uint32_t fastReadY(uint32_t addr) {
         addr &= kMask24;
-        if (addr < kIntXYSize) {
-            if ((omr & 0x04u) && addr >= 0x0100u && addr <= 0x01FFu)
-                return sineRom[addr - 0x0100u];
+        if (addr < kIntXYSize)
             return yInt[addr];
-        }
         if (addr >= kExtBase && addr < kExtBase + kExtSize)
             return extRam[addr - kExtBase];
         if (addr >= 0xFFFF80u)
@@ -398,6 +396,10 @@ private:
         addr &= kMask24;
         val &= kMask24;
         if (addr < kIntXYSize) {
+            if (VA_UNLIKELY(dataRomMapped_ && (addr - 0x0100u) < 0x0100u)) {
+                yLowShadow_[addr - 0x0100u] = val;
+                return;
+            }
             yInt[addr] = val;
             return;
         }
@@ -482,6 +484,12 @@ private:
         updateAddrReg(regIdx, delta);
     }
 
+    std::array<uint32_t, 256> xLowShadow_{};
+    std::array<uint32_t, 256> yLowShadow_{};
+    bool dataRomMapped_ = false;
+    VA_COLD_ABI void syncDataRomOverlay() noexcept;
+    VA_COLD_ABI uint8_t computeLinearMask() const noexcept;
+
     inline uint32_t fastCalcEaNoExt(uint8_t eaMode) {
         const uint8_t mode = (eaMode >> 3) & 7u;
         const uint8_t reg  = eaMode & 7u;
@@ -514,7 +522,7 @@ private:
                           bool updateV = false, bool overflow = false);
     bool evalCond(uint8_t cc) const;
     uint32_t calcEa(uint8_t eaMode, bool& isImm, uint32_t& extWord, bool& usedExt, bool fetchExt = true);
-    void updateAddrReg(uint8_t regIdx, int32_t delta);
+    VA_COLD_ABI void updateAddrReg(uint8_t regIdx, int32_t delta);
 
     inline void pushStack(uint32_t hi, uint32_t lo) {
         stackH[sp & 15] = hi & kMask24;
@@ -526,7 +534,7 @@ private:
         hi = stackH[sp & 15];
         lo = stackL[sp & 15];
     }
-    void checkLoopEnd();
+    VA_COLD_ABI void checkLoopEnd();
 
     VA_COLD_ABI void execParallel(uint32_t op, uint8_t moveType);
     VA_COLD_ABI void execParallelAlu(uint8_t aluByte, int64_t& aOut, int64_t& bOut,
@@ -560,10 +568,10 @@ private:
     }
 
     uint32_t cyclesToNextTimerEvent() const;
-    void advanceTimersBy(uint32_t dspCycles);
+    VA_COLD_ABI void advanceTimersBy(uint32_t dspCycles);
     void advanceTimers();
     bool timerRegWritten_ = false;
-    bool serviceInterrupts();
+    VA_COLD_ABI bool serviceInterrupts();
     void dispatchInterruptVector(uint32_t vecOffset, uint32_t ipl);
     void resetPeripherals();
 

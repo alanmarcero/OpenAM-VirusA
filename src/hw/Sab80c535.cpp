@@ -367,14 +367,17 @@ void Sab80c535::advancePeripherals(int cycles) {
 
     // SAB 80C535 Timer 2 (T2CON.7 = T2PS: 0 = fosc/12, 1 = fosc/24;
     // T2CON.1:0 = T2I: 0 = stopped, 1 = timer, 2 = counter on P1.7/T2 1->0 edge, 3 = gated timer while P1.7/T2 high).
-    const bool t2PinHigh = sampleT2PinHigh();
-    const bool t2FallingEdge = t2PrevPinHigh_ && !t2PinHigh;
-    t2PrevPinHigh_ = t2PinHigh;
     const uint8_t t2i = T2CON & 0x03u;
     if (t2i != 0u) {
         uint32_t stepT2 = 0u;
-        if (t2i == 2u)
-            stepT2 = t2FallingEdge ? 1u : 0u;
+        bool t2PinHigh = true;
+        if (t2i >= 2u) {
+            t2PinHigh = sampleT2PinHigh();
+            const bool t2FallingEdge = t2PrevPinHigh_ && !t2PinHigh;
+            t2PrevPinHigh_ = t2PinHigh;
+            if (t2i == 2u)
+                stepT2 = t2FallingEdge ? 1u : 0u;
+        }
         if (t2i == 1u || (t2i == 3u && t2PinHigh)) {
             const uint32_t uCyc = static_cast<uint32_t>(cycles);
             if ((T2CON & 0x80u) != 0u) {
@@ -719,18 +722,18 @@ int Sab80c535::step() {
         // MOVC / MOVX
         case 0x83: ACC = codeByte(static_cast<uint16_t>(PC + ACC)); updateParity(); cyc = 2; break;
         case 0x93: ACC = codeByte(static_cast<uint16_t>(getDPTR() + ACC)); updateParity(); cyc = 2; break;
-        case 0xE0: ACC = xRead_ ? xRead_(getDPTR()) : 0xFF; updateParity(); cyc = 2; break;
+        case 0xE0: ACC = readXData(getDPTR()); updateParity(); cyc = 2; break;
         case 0xE2: case 0xE3: {
             const uint16_t ea = static_cast<uint16_t>((uint16_t(P2) << 8) | getR(op & 1));
-            ACC = xRead_ ? xRead_(ea) : 0xFF;
+            ACC = readXData(ea);
             updateParity();
             cyc = 2;
             break;
         }
-        case 0xF0: if (xWrite_) xWrite_(getDPTR(), ACC); cyc = 2; break;
+        case 0xF0: writeXData(getDPTR(), ACC); cyc = 2; break;
         case 0xF2: case 0xF3: {
             const uint16_t ea = static_cast<uint16_t>((uint16_t(P2) << 8) | getR(op & 1));
-            if (xWrite_) xWrite_(ea, ACC);
+            writeXData(ea, ACC);
             cyc = 2;
             break;
         }
