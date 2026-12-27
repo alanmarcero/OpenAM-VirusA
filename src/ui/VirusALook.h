@@ -14,12 +14,13 @@ inline constexpr float kLightX = -0.354f;
 inline constexpr float kLightY = -0.612f;
 inline constexpr float kLightZ =  0.707f;
 
-// Canonical 1840x804 panoramic Virus A Keyboard geometry constants.
+// Canonical 1840x824 panoramic Virus A Keyboard geometry constants.
 inline constexpr int kCanvasW     = 1840;
 inline constexpr int kTopBarH     = 34;
 inline constexpr int kUnisonDeckH = 44;
-inline constexpr int kPanelH      = 726 + kUnisonDeckH; // Total hero height = 34 + 770 = 804
-inline constexpr int kHeroH       = kTopBarH + kPanelH;
+inline constexpr int kPanelH      = 726 + kUnisonDeckH; // Total hero height = 34 + 770 + 20 = 824
+inline constexpr int kFooterH     = 20;
+inline constexpr int kHeroH       = kTopBarH + kPanelH + kFooterH;
 inline constexpr int kDrawerH   = 258;
 inline constexpr int kKeyLow    = 36;  // C2
 inline constexpr int kKeyHigh   = 84;  // C6 (49 keys, 29 white)

@@ -378,14 +378,17 @@ void OpenVirusAEditor::resized() {
     const int h = getHeight();
     if (w <= 0 || h <= 0)
         return;
-    const int baseH = kHeroH + (drawerMode_ != 0 ? kDrawerH : 0);
-    const float sy = static_cast<float>(h) / static_cast<float>(baseH);
+    const auto content = getLocalBounds().withTrimmedBottom(kFooterH);
+    const int contentH = std::max(1, content.getHeight());
+    const int contentBaseH = kTopBarH + kPanelH + (drawerMode_ != 0 ? kDrawerH : 0);
+    const float sy = static_cast<float>(contentH) / static_cast<float>(contentBaseH);
     const int barH = std::max(26, juce::roundToInt(static_cast<float>(kTopBarH) * sy));
     const int panelH = juce::roundToInt(static_cast<float>(kPanelH) * sy);
 
-    panel_.setBounds(0, barH, w, (drawerMode_ == 0) ? (h - barH) : panelH);
+    const int effectivePanelH = (drawerMode_ == 0) ? (contentH - barH) : panelH;
+    panel_.setBounds(0, barH, w, std::max(0, effectivePanelH));
     const int drY = barH + panelH;
-    const int drH = std::max(0, h - drY);
+    const int drH = std::max(0, contentH - drY);
     deepDrawer_.setBounds(0, drY, w, drH);
     siliconDrawer_.setBounds(0, drY, w, drH);
 
@@ -435,17 +438,18 @@ void OpenVirusAEditor::resized() {
     placeRight(loadRomBtn_, 48);
 
     if (browserOverlay_ != nullptr && browserOverlay_->isVisible())
-        browserOverlay_->setBounds(getLocalBounds().withTrimmedTop(barH).reduced(18, 12));
+        browserOverlay_->setBounds(content.withTrimmedTop(barH).reduced(18, 12));
     if (settingsOverlay_ != nullptr && settingsOverlay_->isVisible())
-        settingsOverlay_->setBounds(getLocalBounds().withTrimmedTop(barH).reduced(36, 18));
+        settingsOverlay_->setBounds(content.withTrimmedTop(barH).reduced(36, 18));
 
     if (!suppressingSizeSave_ && w >= kMinEditorW)
         proc_.setSavedEditorSize(w, h);
 }
 
 void OpenVirusAEditor::paint(juce::Graphics& g) {
-    const int baseH = kHeroH + (drawerMode_ != 0 ? kDrawerH : 0);
-    const int barH = std::max(26, juce::roundToInt(static_cast<float>(getHeight()) * static_cast<float>(kTopBarH) / static_cast<float>(baseH)));
+    const int contentH = std::max(1, getHeight() - kFooterH);
+    const int contentBaseH = kTopBarH + kPanelH + (drawerMode_ != 0 ? kDrawerH : 0);
+    const int barH = std::max(26, juce::roundToInt(static_cast<float>(contentH) * static_cast<float>(kTopBarH) / static_cast<float>(contentBaseH)));
     const auto pal = paletteForTheme(uiTheme_);
 
     g.setColour(pal.barBg);
@@ -480,6 +484,17 @@ void OpenVirusAEditor::paint(juce::Graphics& g) {
         drawCh(mf.getY(), lastSnap_.peakOut1L);
         drawCh(mf.getY() + mh + 2.0f, lastSnap_.peakOut1R);
     }
+
+    const auto footer = getLocalBounds().removeFromBottom(kFooterH);
+    g.setColour(pal.barBg);
+    g.fillRect(footer);
+    g.setColour(pal.barLine);
+    g.fillRect(footer.getX(), footer.getY(), footer.getWidth(), 1);
+    g.setColour(pal.btnText.withAlpha(0.8f));
+    g.setFont(look_.fontMono(11.0f));
+    g.drawText("v" JucePlugin_VersionString,
+               footer.reduced(8, 1).withTrimmedRight(18),
+               juce::Justification::centredRight, false);
 }
 
 void OpenVirusAEditor::paintOverChildren(juce::Graphics& g) {

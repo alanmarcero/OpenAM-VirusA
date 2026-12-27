@@ -152,6 +152,8 @@ int main() {
     // 1. UI layout invariants (32 knobs, 27 switches, 52 LEDs, zero overlaps/OOB).
     const auto errs = panel.verifyUiInvariants();
     check(errs.isEmpty(), "UI invariants hold (0 OOB/overlaps, 52 LEDs)");
+    check(panel.getBottom() == editor->getHeight() - virusa::ui::kFooterH,
+          "Hero panel clears 20px bottom version footer");
 
     // Initial UNDO/REDO button enable state and empty-stack Cmd+Z.
     {
@@ -575,6 +577,8 @@ int main() {
         // Tab switch mid-drag ends active parameter gesture cleanly (1:1 pairing).
         editor->setDrawerMode(1, false);
         editor->setSize(virusa::ui::kCanvasW, virusa::ui::kHeroH + virusa::ui::kDrawerH);
+        check(editor->deepDrawer().getBottom() == editor->getHeight() - virusa::ui::kFooterH,
+              "Deep drawer clears 20px bottom version footer");
         auto& deep = editor->deepDrawer();
         deep.setActiveTab(0);
         GestureCounter gc;
@@ -588,6 +592,9 @@ int main() {
         }
         check(gc.begins == 1 && gc.ends == 1, "Deep drawer tab switch during drag pairs gesture 1:1");
         deep.setActiveTab(0);
+        editor->setDrawerMode(2, false);
+        check(editor->siliconDrawer().getBottom() == editor->getHeight() - virusa::ui::kFooterH,
+              "Silicon drawer clears 20px bottom version footer");
         editor->setDrawerMode(0, false);
         editor->setSize(virusa::ui::kCanvasW, virusa::ui::kHeroH);
     }

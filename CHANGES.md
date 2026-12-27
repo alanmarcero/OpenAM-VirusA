@@ -1,5 +1,8 @@
 # OpenAM-VirusA changes
 
+## 1.0.8
+- Added a 20 px bottom footer bar across all editor views (Hero, Deep Edit, and Silicon Inspector) showing the plugin version (`v1.0.8`) in the bottom-right corner clear of the 18x18 resize grip, piano keys, wood cheeks, and drawer controls.
+
 ## 1.0.7
 - Raised polyphony to 24 voices by stacking two Virus A hardware boards (2x12 voices, enabled by default) with per-channel least-busy / round-robin Note On routing, exact `(channel, note)` Note Off ownership, Mono/Hold/Arp primary-board routing, full state/parameter/SysEx/MIDI mirroring, and automatic idle sleep on the secondary board for ~zero idle CPU overhead.
 - Excluded `python`, `python3*`, and `pythonw` helper processes from `LastSessionState` auto-persistence.
