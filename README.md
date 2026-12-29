@@ -60,10 +60,10 @@ Optional CMake flags:
 
 ## Firmware ROM & Licensing
 
-- All original source code in this repository is licensed under **MPL-2.0** (see [`LICENSE`](LICENSE)).
+- All original source code in this repository is licensed under **AGPL-3.0** (see [`LICENSE`](LICENSE) and [`THIRD_PARTY.md`](THIRD_PARTY.md)).
 - Bundled static fonts in [`fonts/`](fonts/) are licensed under the **SIL Open Font License 1.1** (`OFL-*.txt`).
 - Bundled patch banks in [`presets/`](presets/) are authored by Alan Marcero, separate from the OS 2.80 firmware and factory presets in [`roms/`](roms/) (see [`presets/README.md`](presets/README.md)).
-- The unmodified Virus A OS 2.80 MIDI update files in [`roms/`](roms/) (`First_A_28.mid` and `second_A_28.mid`) are **excluded** from the MPL-2.0 license and remain under their original firmware copyright (`2001`, all rights reserved). See [`roms/README.md`](roms/README.md) for details. Custom `.zip` / `.mid` / `.bin` Virus A OS 2.80 images can also be loaded at runtime via `ROM` or drag-and-drop.
+- The unmodified Virus A OS 2.80 MIDI update files in [`roms/`](roms/) (`First_A_28.mid` and `second_A_28.mid`) are **excluded** from the AGPL-3.0 license and remain under their original firmware copyright (`2001`, all rights reserved). See [`roms/README.md`](roms/README.md) for details. Custom `.zip` / `.mid` / `.bin` Virus A OS 2.80 images can also be loaded at runtime via `ROM` or drag-and-drop.
 
 ## License
 
