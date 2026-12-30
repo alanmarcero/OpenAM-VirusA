@@ -337,7 +337,7 @@ void VirusAPanel::setSnapshot(const OpenVirusAProcessor::UiSnapshotPod& snap) {
                          || (std::memcmp(prev.lcdRaw1, snap.lcdRaw1, 16) != 0)
                          || (std::memcmp(prev.lcdCgram, snap.lcdCgram, 64) != 0);
     if (lcdChanged)
-        repaintLogicalRect(lcdBezelRect_.expanded(4.0f));
+        repaintLogicalRect(lcdBezelRect_.expanded(28.0f, 24.0f));
 
     const uint64_t ledDiff = prev.ledBits ^ snap.ledBits;
     if (ledDiff != 0u) {
@@ -738,7 +738,7 @@ void VirusAPanel::paint(juce::Graphics& g) {
     const auto clip = g.getClipBounds().toFloat();
 
     // 2x16 green-yellow LM16255 LCD driven directly by emulated HD44780 DDRAM + CGRAM.
-    if (clip.intersects(lcdBezelRect_.expanded(4.0f)))
+    if (clip.intersects(lcdBezelRect_.expanded(28.0f, 24.0f)))
         VirusALook::drawVirusLcd(g, lcdBezelRect_, s.lcdRaw0, s.lcdRaw1, s.lcdCgram, s.lcdDisplayOn);
 
     // Hover affordance on "-- DEMO --" trigger below CTRL + EDIT.

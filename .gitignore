@@ -6,9 +6,8 @@ CMakeUserPresets.json
 *.swo
 *.user
 *.bin
+*.rom
 *.mid
-!roms/First_A_28.mid
-!roms/second_A_28.mid
 *.zip
 *.pkg
 dist/

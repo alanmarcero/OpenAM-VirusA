@@ -4,7 +4,7 @@
 #include "PluginEditor.h"
 #include "VirusAParamText.h"
 
-#if defined(OPENAM_VIRUSA_BUNDLED_ROM) && OPENAM_VIRUSA_BUNDLED_ROM
+#if defined(OPENAM_VIRUSA_EMBED_ROM_BIN) && OPENAM_VIRUSA_EMBED_ROM_BIN
  #include "VirusARoms.h"
 #endif
 #include "VirusAPresets.h"
@@ -2354,6 +2354,15 @@ void OpenVirusAProcessor::publishSnapshotLocked() {
     std::memcpy(dst.lcdRaw1, board_.lcd.ddram.data() + 0x40, 16);
     std::memcpy(dst.lcdCgram, board_.lcd.cgram.data(), 64);
     dst.lcdDisplayOn = board_.lcd.displayOn;
+    if (!tel.romValid) {
+        static constexpr char kLine0[17] = "  NO ROM LOADED ";
+        static constexpr char kLine1[17] = " CLICK LOAD ROM ";
+        std::memcpy(dst.lcdLine0, kLine0, 17);
+        std::memcpy(dst.lcdLine1, kLine1, 17);
+        std::memcpy(dst.lcdRaw0, kLine0, 16);
+        std::memcpy(dst.lcdRaw1, kLine1, 16);
+        dst.lcdDisplayOn = true;
+    }
     dst.ledBits = tel.ledBits;
     dst.lfo1LedPwm = tel.lfo1LedPwm;
     dst.lfo2LedPwm = tel.lfo2LedPwm;
@@ -2890,29 +2899,6 @@ bool OpenVirusAProcessor::loadBundledRom() {
         return installRomImage(binImg, "OS 2.80 (Embedded)", "<embedded:custom>", false);
     }
 #endif
-#if defined(OPENAM_VIRUSA_BUNDLED_ROM) && OPENAM_VIRUSA_BUNDLED_ROM
-    // Cache one seeded cold-boot template here so VirusABoard stays factory-pure and instantiation stays fast.
-    static std::once_flag sBundledOnce;
-    static virusa::VirusABoard sBundledTemplate;
-    std::call_once(sBundledOnce, []() {
-        virusa::VirusARomImage img;
-        const bool ok = virusa::VirusARomLoader::loadFromMidBuffers(
-            reinterpret_cast<const uint8_t*>(virusaroms::First_A_28_mid),
-            static_cast<size_t>(virusaroms::First_A_28_midSize),
-            reinterpret_cast<const uint8_t*>(virusaroms::second_A_28_mid),
-            static_cast<size_t>(virusaroms::second_A_28_midSize),
-            "Bundled OS 2.80 (v280g)",
-            img);
-        if (!ok || !img.valid || !sBundledTemplate.loadRom(img))
-            return;
-        seedBundledNvram(sBundledTemplate);
-        (void)sBundledTemplate.boot(12000);
-    });
-    if (sBundledTemplate.isBooted() && sBundledTemplate.rom.valid) {
-        return installBootedBoard(sBundledTemplate, "OS 2.80 v280g (Bundled)",
-                                  "<bundled:roms/First_A_28.mid+second_A_28.mid>", false);
-    }
-#endif
     return false;
 }
 
@@ -2990,7 +2976,7 @@ void OpenVirusAProcessor::changeProgramName(int index, const juce::String& newNa
 juce::String OpenVirusAProcessor::currentPatchDisplayName() const {
     const auto snap = getUiSnapshot();
     if (!snap.booted)
-        return "[A000] BA Air4Lfe";
+        return "[NO ROM] Click ROM";
     const int bank = std::clamp(currentBank.load(std::memory_order_relaxed), 0, 4);
     const int prog = std::clamp(currentProgram.load(std::memory_order_relaxed), 0, 127);
     static constexpr const char* kBankLetter = "ABCDM";
@@ -3231,7 +3217,7 @@ void OpenVirusAProcessor::applyExtendedSettings(const suite::ExtendedSettings& n
 suite::HardwareRomInfo OpenVirusAProcessor::buildHardwareRomInfo() const {
     suite::HardwareRomInfo info;
     info.isHardwareEmulator = true;
-    info.expectedFiles = "First_A_28.mid + second_A_28.mid (bundled) or Virus_A_Series_OS280-EN.zip / .bin";
+    info.expectedFiles = "Virus_A_Series_OS280-EN.zip, First_A_28.mid + second_A_28.mid, or 512 KB .bin";
     const auto snap = getUiSnapshot();
     info.loadedPath = loadedRomPath_;
     info.sha256 = loadedRomSha256_;

@@ -285,7 +285,7 @@ void OpenVirusAEditor::configureTopBar() {
     patchPill_.onWheel = [this](int d) { stepProgram(-d); };
     addAndMakeVisible(patchPill_);
 
-    styleBarButton(loadRomBtn_, "ROM", "Load custom Virus A OS 2.80 .zip / .mid / .bin ROM");
+    styleBarButton(loadRomBtn_, "ROM", "Load Virus A OS 2.80 .zip / .mid / .bin ROM");
     loadRomBtn_.onClick = [this]() { promptLoadRom(); };
     addAndMakeVisible(loadRomBtn_);
 
@@ -608,8 +608,10 @@ void OpenVirusAEditor::timerCallback() {
 
     const auto snap = proc_.getUiSnapshot();
     const bool panelChanged = panelVisualsChanged(lastSnap_, snap, reducedMotion_);
-    const bool meterChanged = (std::abs(lastSnap_.peakOut1L - snap.peakOut1L) > 0.01f ||
-                               std::abs(lastSnap_.peakOut1R - snap.peakOut1R) > 0.01f);
+    const bool meterChanged = (std::abs(lastPaintedOut1L_ - snap.peakOut1L) > 0.01f ||
+                               std::abs(lastPaintedOut1R_ - snap.peakOut1R) > 0.01f ||
+                               (snap.peakOut1L == 0.0f && lastPaintedOut1L_ != 0.0f) ||
+                               (snap.peakOut1R == 0.0f && lastPaintedOut1R_ != 0.0f));
     const bool toastChanged = (std::strncmp(lastSnap_.statusToast, snap.statusToast, sizeof(snap.statusToast)) != 0);
     const bool nameChanged = (std::memcmp(lastSnap_.editBuffer + 240, snap.editBuffer + 240, lastPatchName_.size()) != 0) ||
                              (std::memcmp(lastSnap_.multiName, snap.multiName, lastMultiName_.size()) != 0);
@@ -639,6 +641,10 @@ void OpenVirusAEditor::timerCallback() {
             siliconDrawer_.setSnapshot(snap);
         if (drawerMode_ == 1 && (editChanged || metaChanged))
             deepDrawer_.refreshValues();
+        if (meterChanged || toastChanged) {
+            lastPaintedOut1L_ = snap.peakOut1L;
+            lastPaintedOut1R_ = snap.peakOut1R;
+        }
         if (meterChanged)
             repaint(meterRect_.expanded(2));
         if (toastChanged)

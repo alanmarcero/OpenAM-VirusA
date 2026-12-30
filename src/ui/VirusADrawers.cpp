@@ -683,10 +683,20 @@ void VirusASiliconDrawer::paint(juce::Graphics& g) {
     const auto c1 = drawCard(1, "SIEMENS SAB 80C535-N @ 12 MHZ");
     drawRow(c1, 0, "PROGRAM COUNTER", juce::String::formatted("$%04X", snap_.mcuPc), col::lcdMid);
     drawRow(c1, 1, "MACHINE CYCLES", juce::String(snap_.mcuCycles));
-    drawRow(c1, 2, "BOOT STATE", snap_.booted ? "READY" : "BOOTING",
+    const char* bootText = "NO ROM";
+    if (snap_.booted)
+        bootText = "READY";
+    if (!snap_.booted && snap_.romValid)
+        bootText = "BOOTING";
+    const char* fwText = "NONE";
+    if (snap_.romOfficial)
+        fwText = "OS 2.80 (v280g)";
+    if (!snap_.romOfficial && snap_.romValid)
+        fwText = "CUSTOM";
+    drawRow(c1, 2, "BOOT STATE", bootText,
             snap_.booted ? juce::Colour(0xff56d364) : col::ledAura);
     drawRow(c1, 3, "FLASH ROM CRC32", juce::String::formatted("0x%08X", snap_.romCrc32));
-    drawRow(c1, 4, "FIRMWARE", snap_.romOfficial ? "OS 2.80 (v280g)" : "CUSTOM");
+    drawRow(c1, 4, "FIRMWARE", fwText);
     drawRow(c1, 5, "LCD LINE 0", juce::String(snap_.lcdLine0).trim(), col::ledCore);
     drawRow(c1, 6, "LCD LINE 1", juce::String(snap_.lcdLine1).trim(), col::inkSilver);
 

@@ -102,7 +102,7 @@ EOF
 
 ofl_files=("$root/fonts"/OFL-*.txt)
 [ "${#ofl_files[@]}" -gt 0 ] || { echo "no OFL-*.txt files in $root/fonts" >&2; exit 1; }
-cat "$root/LICENSE" "$root/roms/README.md" "${ofl_files[@]}" > "$work/resources/LICENSE.txt"
+cat "$root/LICENSE" "${ofl_files[@]}" > "$work/resources/LICENSE.txt"
 
 cat > "$work/distribution.xml" <<EOF
 <?xml version="1.0" encoding="utf-8"?>

@@ -142,7 +142,7 @@ int main(int argc, char** argv) {
     auto proc = std::make_unique<OpenVirusAProcessor>();
     proc->prepareToPlay(48000.0, 256);
 
-    // Run a brief audio settle pass so bundled OS 2.80 settles onto A000 BA Air4Lfe.
+    // Run a brief audio settle pass when a ROM is loaded.
     juce::AudioBuffer<float> buf(2, 256);
     juce::MidiBuffer midi;
     for (int b = 0; b < 8; ++b) {
@@ -187,13 +187,17 @@ int main(int argc, char** argv) {
         }
 
         // A 0 dBFS note with the longest release through the maximum effects ends within the reported tail.
-        const double tail = proc->getTailLengthSeconds();
-        const double ring = maxFxRing(tail + 5.0);
-        std::printf("Tail: output falls below -60 dBFS %.1f s after note-off; tail %.0f s\n", ring, tail);
-        if (ring < 0.0 || ring >= tail) {
-            std::fprintf(stderr, "[FAIL] The longest release through the maximum effects must end within the tail\n");
-            return 1;
+        if (proc->getUiSnapshot().booted) {
+            const double tail = proc->getTailLengthSeconds();
+            const double ring = maxFxRing(tail + 5.0);
+            std::printf("Tail: output falls below -60 dBFS %.1f s after note-off; tail %.0f s\n", ring, tail);
+            if (ring < 0.0 || ring >= tail) {
+                std::fprintf(stderr, "[FAIL] The longest release through the maximum effects must end within the tail\n");
+                return 1;
+            }
         }
+        if (!proc->getUiSnapshot().booted)
+            std::printf("[INFO] No Virus A OS 2.80 ROM loaded; skipped live audio tail measurement.\n");
 
         std::printf("[PASS] OpenAMVirusAShot UI invariants verified (32 knobs, 27 switches, 52 LEDs, 0 overlaps)\n");
         return 0;

@@ -38,6 +38,8 @@ public:
     void setSnapshotFrozen(bool frozen) { siliconDrawer_.setSnapshotFrozen(frozen); }
     void setTopBarSnapshot(const OpenVirusAProcessor::UiSnapshotPod& snap) {
         lastSnap_ = snap;
+        lastPaintedOut1L_ = snap.peakOut1L;
+        lastPaintedOut1R_ = snap.peakOut1R;
         repaint();
     }
     void applyUiPreferences(const suite::ExtendedSettings& settings);
@@ -136,6 +138,8 @@ private:
 
     juce::Rectangle<int> meterRect_;
     OpenVirusAProcessor::UiSnapshotPod lastSnap_{};
+    float lastPaintedOut1L_ = -1.0f;
+    float lastPaintedOut1R_ = -1.0f;
     suite::UiTheme uiTheme_ = suite::UiTheme::Original;
     int drawerMode_ = 0;
     int lastDrawerModeUi_ = -1;

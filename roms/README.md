@@ -1,21 +1,25 @@
-# Virus A OS 2.80 Firmware Files
+# Virus A OS 2.80 Firmware ROM Setup
 
-This directory contains the unmodified Standard MIDI File (`.mid`) firmware update files extracted from the official public `Virus_A_Series_OS280-EN.zip` release (`https://www.virus.info/download/248/Virus-A-Series-OS-2.80-English`):
+This repository does **not** distribute Virus A firmware ROM files. Supply your own legally obtained Virus A OS 2.80 firmware image.
 
-- `First_A_28.mid` (514,611 bytes, SHA-1 `8b9627e0ecc9e096d90255034b023e4fc85e4eea`)
-- `second_A_28.mid` (514,611 bytes, SHA-1 `619c7d2b04d0e5fc005067571e6dbdde37fac28d`)
+## Accepted Formats
 
-Decoded 512 KB flash image verification:
+- Official OS 2.80 archive (`Virus_A_Series_OS280-EN.zip`)
+- Standard MIDI File update pair (`First_A_28.mid` + `second_A_28.mid`)
+- Raw decoded 512 KB (`524,288`-byte) flash image (`.bin` / `.rom`)
+
+Verified official OS 2.80 (`v280g`) flash image checksums:
 - Size: `524,288` bytes
 - CRC32: `087cd808`
 - SHA-1: `fe3310a165c208473822455c75ee5b2a6de34bc8`
 - Version tag: `[08-20-2001-16:58:54][v280g]`
 
-## Copyright & Licensing Exclusion
+## Loading the ROM
 
-The firmware files in this `roms/` directory are **NOT** covered by the root Mozilla Public License 2.0 (`LICENSE`). They are explicitly excluded from the repository's MPL-2.0 grant.
-
-Original firmware copyright notice:
-> © 2001 by the original Virus A OS 2.80 firmware copyright holder with all rights reserved.
+1. Click **`ROM`** in the top bar (or **`Load ROM...`** in Settings) and select your `.zip`, `.mid`, or `.bin` file, or drag and drop it onto the plugin window.
+2. Or place the ROM files in one of the auto-discovered folders:
+   - `~/Documents/Alan Marcero/OpenAM-VirusA/ROMs/`
+   - `~/Documents/OpenAM-VirusA/ROMs/`
+   - This local `roms/` folder when building and testing from source (git-ignored).
 
 OpenAM-VirusA is an unofficial independent hardware-emulated software recreation.

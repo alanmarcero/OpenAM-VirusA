@@ -33,7 +33,6 @@ if (Test-Path "$art\CLAP\OpenAM-VirusA.clap") {
 }
 Copy-Item -Force "$art\Standalone\OpenAM-VirusA.exe" "$out\"
 Copy-Item -Force README.md, LICENSE "$out\"
-Copy-Item -Force roms\README.md "$out\ROM-LICENSE.md"
 Copy-Item -Force fonts\OFL-*.txt "$out\"
 Compress-Archive -Path "$out\*" -DestinationPath "$out.zip" -Force
 Write-Host "Packaged $out.zip"

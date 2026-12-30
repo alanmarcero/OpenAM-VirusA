@@ -73,18 +73,6 @@ inline bool isAsciiDigit(char c) noexcept {
     return c >= '0' && c <= '9';
 }
 
-struct BundledTemplateStore {
-    std::mutex mutex;
-    std::atomic<bool> ready{ false };
-    VirusARomImage registeredRom;
-    VirusABoard booted;
-};
-
-BundledTemplateStore& templateStore() {
-    static BundledTemplateStore store;
-    return store;
-}
-
 inline float flushDenormal(float x) noexcept {
     return (std::abs(x) < 1e-24f) ? 0.0f : x;
 }
@@ -620,39 +608,6 @@ void VirusABoard::copyStateFrom(const VirusABoard& src) {
     ledLatchFresh_ = src.ledLatchFresh_;
     hi08Touched_ = false;
     wireCallbacks();
-}
-
-void VirusABoard::registerBundledRom(const VirusARomImage& image) {
-    if (!image.valid || image.flash.size() != VirusARomImage::kFlashSize)
-        return;
-    auto& store = templateStore();
-    std::lock_guard<std::mutex> lk(store.mutex);
-    if (!store.ready.load(std::memory_order_relaxed) && !store.registeredRom.valid)
-        store.registeredRom = image;
-}
-
-const VirusABoard& VirusABoard::bundledBootedTemplate() {
-    auto& store = templateStore();
-    if (store.ready.load(std::memory_order_acquire))
-        return store.booted;
-    std::lock_guard<std::mutex> lk(store.mutex);
-    if (store.ready.load(std::memory_order_relaxed))
-        return store.booted;
-    VirusARomImage img;
-    if (store.registeredRom.valid)
-        img = store.registeredRom;
-    if (!img.valid) {
-        const std::string path = VirusARomLoader::findDefaultRomPath();
-        if (!path.empty())
-            (void)VirusARomLoader::loadFromFile(path, img);
-    }
-    if (!img.valid || !store.booted.loadRom(img) || !store.booted.boot(12000)) {
-        static const VirusABoard kEmpty;
-        return kEmpty;
-    }
-    store.registeredRom = VirusARomImage{};
-    store.ready.store(true, std::memory_order_release);
-    return store.booted;
 }
 
 void VirusABoard::runMs(int ms) {

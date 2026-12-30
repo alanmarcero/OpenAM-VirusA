@@ -63,11 +63,19 @@ endif()
 if(OPENAMVIRUSA_BUILD_TESTS)
     add_executable(test_virusa_rom tests/test_virusa_rom.cpp)
     target_link_libraries(test_virusa_rom PRIVATE virusa_core)
-    add_test(NAME test_virusa_rom COMMAND test_virusa_rom "${CMAKE_CURRENT_SOURCE_DIR}/roms/First_A_28.mid")
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/roms/First_A_28.mid")
+        add_test(NAME test_virusa_rom COMMAND test_virusa_rom "${CMAKE_CURRENT_SOURCE_DIR}/roms/First_A_28.mid")
+    else()
+        add_test(NAME test_virusa_rom COMMAND test_virusa_rom)
+    endif()
 
     add_executable(test_virusa_hw tests/test_virusa_hw.cpp)
     target_link_libraries(test_virusa_hw PRIVATE virusa_core)
-    add_test(NAME test_virusa_hw COMMAND test_virusa_hw "${CMAKE_CURRENT_SOURCE_DIR}/roms/First_A_28.mid")
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/roms/First_A_28.mid")
+        add_test(NAME test_virusa_hw COMMAND test_virusa_hw "${CMAKE_CURRENT_SOURCE_DIR}/roms/First_A_28.mid")
+    else()
+        add_test(NAME test_virusa_hw COMMAND test_virusa_hw)
+    endif()
 endif()
 
 if(OPENAMVIRUSA_BUILD_PLUGIN)
@@ -120,24 +128,21 @@ if(OPENAMVIRUSA_BUILD_PLUGIN)
             fonts/Michroma-Regular.ttf)
     set_target_properties(OpenAMVirusAFonts PROPERTIES POSITION_INDEPENDENT_CODE ON)
 
-    set(VIRUSA_ROM_SOURCES
-        roms/First_A_28.mid
-        roms/second_A_28.mid)
-    set(VIRUSA_ROM_DEFS OPENAM_VIRUSA_BUNDLED_ROM=1)
+    set(VIRUSA_ROM_DEFS)
+    set(VIRUSA_ROM_LIBS)
     if(OPENAM_VIRUSA_EMBED_ROM_PATH)
         if(NOT EXISTS "${OPENAM_VIRUSA_EMBED_ROM_PATH}")
             message(FATAL_ERROR "OPENAM_VIRUSA_EMBED_ROM_PATH does not exist: ${OPENAM_VIRUSA_EMBED_ROM_PATH}")
         endif()
         configure_file("${OPENAM_VIRUSA_EMBED_ROM_PATH}" "${CMAKE_CURRENT_BINARY_DIR}/virus_a_embed.bin" COPYONLY)
-        list(APPEND VIRUSA_ROM_SOURCES "${CMAKE_CURRENT_BINARY_DIR}/virus_a_embed.bin")
+        juce_add_binary_data(OpenAMVirusARoms
+            NAMESPACE virusaroms
+            HEADER_NAME VirusARoms.h
+            SOURCES "${CMAKE_CURRENT_BINARY_DIR}/virus_a_embed.bin")
+        set_target_properties(OpenAMVirusARoms PROPERTIES POSITION_INDEPENDENT_CODE ON)
         list(APPEND VIRUSA_ROM_DEFS OPENAM_VIRUSA_EMBED_ROM_BIN=1)
+        list(APPEND VIRUSA_ROM_LIBS OpenAMVirusARoms)
     endif()
-
-    juce_add_binary_data(OpenAMVirusARoms
-        NAMESPACE virusaroms
-        HEADER_NAME VirusARoms.h
-        SOURCES ${VIRUSA_ROM_SOURCES})
-    set_target_properties(OpenAMVirusARoms PROPERTIES POSITION_INDEPENDENT_CODE ON)
 
     juce_add_binary_data(OpenAMVirusAPresets
         NAMESPACE virusapresets
@@ -174,7 +179,7 @@ if(OPENAMVIRUSA_BUILD_PLUGIN)
         PRIVATE
             virusa_core
             OpenAMVirusAFonts
-            OpenAMVirusARoms
+            ${VIRUSA_ROM_LIBS}
             OpenAMVirusAPresets
             $<$<PLATFORM_ID:Linux>:atomic>
             juce::juce_audio_utils

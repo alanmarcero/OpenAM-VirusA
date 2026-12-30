@@ -1,5 +1,10 @@
 # OpenAM-VirusA changes
 
+## 1.0.10
+- Removed firmware ROM files from the repository and release builds (bring your own Virus A OS 2.80 `.zip`, `.mid` pair, or 512 KB `.bin` ROM via `ROM`, drag-and-drop, or the `ROMs` folder).
+- Expanded LCD partial repaint and paint-clip margins to cover the full LCD backlight ambient spill.
+- Fixed top-bar stereo peak meter decay so slow release tails always settle cleanly to zero.
+
 ## 1.0.9
 - Accelerated `DSP56303` and `80C535` real-time DAW throughput on Windows (`preserve_most` cold helpers on x64/ARM64, in-object memory arrays, `OMR.DE` sine/companding ROM overlay, fast linear dual-parallel AGU, direct `80C535` fast-memory reads/writes, SSE2 polyphase resampler, `DualBoardPool` dual-board worker, dirty-driven parameter sync, skipped disabled aux-bus resampling, and lock-free `getProgramName`).
 

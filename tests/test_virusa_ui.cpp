@@ -770,10 +770,15 @@ int main() {
         check(proc->deleteUserPatchBank("user_EmptyBank"), "deleteUserPatchBank removes EmptyBank");
         const auto hwZip = tmpRoot.getChildFile("hw_bank.zip");
         const bool hwZipOk = proc->exportPatchPackZip(hwZip);
-        juce::ZipFile zHw(hwZip);
-        check(hwZipOk && zHw.getNumEntries() == 1 &&
-                  zHw.getEntry(0)->filename == "OpenAM-VirusA-Bank.syx",
-              "exportPatchPackZip exports active hardware bank when bankId is omitted");
+        if (proc->getUiSnapshot().booted) {
+            juce::ZipFile zHw(hwZip);
+            check(hwZipOk && zHw.getNumEntries() == 1 &&
+                      zHw.getEntry(0)->filename == "OpenAM-VirusA-Bank.syx",
+                  "exportPatchPackZip exports active hardware bank when bankId is omitted");
+        }
+        if (!proc->getUiSnapshot().booted) {
+            check(!hwZipOk, "exportPatchPackZip rejects hardware bank export cleanly when no ROM is loaded");
+        }
         check(!proc->exportPatchPackZip(juce::File()) && !proc->exportPatchPackZip(tmpRoot),
               "exportPatchPackZip rejects empty and directory targets");
         const auto outsideZip = outsideDir.getChildFile("keep.zip");
@@ -1331,7 +1336,8 @@ int main() {
                 for (const auto& candidate : {
                          juce::File::getCurrentWorkingDirectory().getChildFile("../roms/First_A_28.mid"),
                          juce::File::getCurrentWorkingDirectory().getChildFile("roms/First_A_28.mid"),
-                         juce::File(__FILE__).getParentDirectory().getParentDirectory().getChildFile("roms/First_A_28.mid") }) {
+                         juce::File(__FILE__).getParentDirectory().getParentDirectory().getChildFile("roms/First_A_28.mid"),
+                         juce::File(virusa::VirusARomLoader::findDefaultRomPath()) }) {
                     if (candidate.existsAsFile()) {
                         romFile = candidate;
                         break;

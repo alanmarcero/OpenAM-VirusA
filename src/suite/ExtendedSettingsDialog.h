@@ -547,7 +547,7 @@ private:
             page->addAndMakeVisible(romLbl);
 
             auto *brBtn = new NoMenuClick<juce::TextButton>("Load ROM...");
-            brBtn->setTooltip("Load a custom Virus A OS 2.80 ROM (.zip / .mid / .bin)");
+            brBtn->setTooltip("Load a Virus A OS 2.80 ROM (.zip / .mid / .bin)");
             brBtn->setBounds(rx, 208, 105, 24);
             brBtn->onClick = [this]() { if (hwInfo_.onBrowseRom) hwInfo_.onBrowseRom(); };
             page->addAndMakeVisible(brBtn);

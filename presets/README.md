@@ -15,6 +15,6 @@ This directory contains two Virus A OS 2.80 Single preset banks (`256` total slo
 
 ## Authorship & Licensing
 
-All patches in this `presets/` directory are authored by **Alan Marcero** (`© 2026 Alan Marcero`). They are completely separate from the unmodified Virus A OS 2.80 firmware and factory preset banks in [`../roms/`](../roms/README.md) (excluded from the repository's MPL-2.0 license).
+All patches in this `presets/` directory are authored by **Alan Marcero** (`© 2026 Alan Marcero`). They are independent of the user-supplied Virus A OS 2.80 firmware ROM (see [`../roms/README.md`](../roms/README.md)).
 
 OpenAM-VirusA and these banks are independent works and are not affiliated with or endorsed by any hardware manufacturer.

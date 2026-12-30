@@ -92,10 +92,6 @@ public:
     bool boot(int maxMs = 8000);
     // Copy complete booted silicon state from another instance and re-wire bus callbacks.
     void copyStateFrom(const VirusABoard& src);
-    // Register the bundled OS 2.80 ROM image (used by bundledBootedTemplate before first boot).
-    static void registerBundledRom(const VirusARomImage& image);
-    // Lazy once-per-process cold-booted board on the bundled OS 2.80 ROM for fast plugin instantiation.
-    static const VirusABoard& bundledBootedTemplate();
 
     void setHostSampleRate(double sampleRate);
     double getHostSampleRate() const { return hostSampleRate_; }

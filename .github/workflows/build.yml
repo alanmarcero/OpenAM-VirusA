@@ -141,7 +141,6 @@ jobs:
           if (Test-Path "$a/CLAP/OpenAM-VirusA.clap") { Copy-Item -Recurse "$a/CLAP/OpenAM-VirusA.clap" "$o/" }
           Copy-Item "$a/Standalone/OpenAM-VirusA.exe" "$o/"
           Copy-Item README.md, LICENSE, fonts/OFL-*.txt "$o/"
-          Copy-Item roms/README.md "$o/ROM-LICENSE.md"
           Compress-Archive -Path "$o/*" -DestinationPath "$o.zip" -Force
 
       - name: Package (macOS Universal .zip + .pkg)
@@ -159,7 +158,6 @@ jobs:
             if [ -e "$b" ]; then codesign --force --deep -s - "$b"; fi
           done
           cp README.md LICENSE fonts/OFL-*.txt "$o/"
-          cp roms/README.md "$o/ROM-LICENSE.md"
           ditto -c -k --sequesterRsrc --keepParent "$o" "$o.zip"
           bash packaging/macos/build_pkg.sh "$o" "$o.pkg" "$v"
 
@@ -175,7 +173,6 @@ jobs:
           cp -R "$a/VST3/OpenAM-VirusA.vst3" "$a/LV2/OpenAM-VirusA.lv2" "$a/Standalone/OpenAM-VirusA" "$o/"
           if [ -e "$a/CLAP/OpenAM-VirusA.clap" ]; then cp -R "$a/CLAP/OpenAM-VirusA.clap" "$o/"; fi
           cp README.md LICENSE fonts/OFL-*.txt "$o/"
-          cp roms/README.md "$o/ROM-LICENSE.md"
           (cd "$o" && zip -r -y "../$o.zip" .)
 
       - uses: actions/upload-artifact@v4
