@@ -163,12 +163,12 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    // Verify 3-item context menu has zero padlocks and exact 3 items.
+    // Verify context menu has zero padlocks and exact 4 unassigned top-level items.
     juce::PopupMenu menu;
     std::vector<float> vals;
     virusa::ui::buildParamContextMenu(proc->midiCc(), editor->look(), "flt_cutoff1", menu, vals);
-    if (menu.getNumItems() != 3) {
-        std::fprintf(stderr, "[FAIL] Expected 3 menu items, got %d\n", menu.getNumItems());
+    if (menu.getNumItems() != 4) {
+        std::fprintf(stderr, "[FAIL] Expected 4 menu items, got %d\n", menu.getNumItems());
         return 1;
     }
 

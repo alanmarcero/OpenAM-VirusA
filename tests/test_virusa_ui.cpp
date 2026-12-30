@@ -285,22 +285,40 @@ int main() {
         check(std::abs(proc->modWheelNow.load()) < 0.01f, "CC 121 resets Mod wheel to 0");
     }
 
-    // 5. Right-click / Alt-click menu contract: exact 3 items, zero padlocks, trigger guard.
+    // 5. Right-click / Alt-click menu contract: Lock Param / MIDI Learn / CC Assignment / Value (+ MIDI Unlearn when assigned).
     {
         juce::PopupMenu menu;
         std::vector<float> vals;
         virusa::ui::buildParamContextMenu(proc->midiCc(), editor->look(), "flt_cutoff1", menu, vals);
-        check(menu.getNumItems() == 3, "Context menu has exact 3 top-level items");
+        check(menu.getNumItems() == 4, "Context menu has exact 4 top-level items when unassigned");
 
         juce::PopupMenu::MenuItemIterator it(menu);
         std::vector<juce::String> labels;
         while (it.next())
             labels.push_back(it.getItem().text);
-        check(labels.size() == 3 &&
+        check(labels.size() == 4 &&
               labels[0] == "Lock Param" &&
-              labels[1] == "CC Assignment" &&
-              labels[2] == "Value",
-              "Context menu labels are exactly Lock Param / CC Assignment / Value");
+              labels[1] == "MIDI Learn" &&
+              labels[2] == "CC Assignment" &&
+              labels[3] == "Value",
+              "Context menu labels are Lock Param / MIDI Learn / CC Assignment / Value");
+
+        proc->midiCc().assignCc("flt_cutoff1", 74);
+        juce::PopupMenu assignedMenu;
+        std::vector<float> assignedVals;
+        virusa::ui::buildParamContextMenu(proc->midiCc(), editor->look(), "flt_cutoff1", assignedMenu, assignedVals);
+        juce::PopupMenu::MenuItemIterator itA(assignedMenu);
+        std::vector<juce::String> assignedLabels;
+        while (itA.next())
+            assignedLabels.push_back(itA.getItem().text);
+        check(assignedLabels.size() == 5 &&
+              assignedLabels[0] == "Lock Param" &&
+              assignedLabels[1] == "MIDI Learn" &&
+              assignedLabels[2] == "MIDI Unlearn (CC 74)" &&
+              assignedLabels[3] == "CC Assignment" &&
+              assignedLabels[4] == "Value",
+              "Assigned context menu includes MIDI Unlearn (CC 74)");
+        proc->midiCc().assignCc("flt_cutoff1", -1);
 
         const auto kc = panel.knobLogicalCenter(16); // flt_cutoff1
         check(virusa::ui::isParamMenuTrigger(makeMouse(panel, kc, juce::ModifierKeys::rightButtonModifier, kc)),
@@ -2110,6 +2128,95 @@ int main() {
         check(proc->heldNotesLo.load() == 0ULL && proc->heldNotesHi.load() == 0ULL,
               "Wave 2: Off-keybed glissando drag immediately releases held mouse note");
         regPanel.mouseUp(makeMouse(regPanel, offKbPt, juce::ModifierKeys::leftButtonModifier, keyPt));
+
+        // MIDI Learn: arming via menu item 6, CC 120/121/123/124 guard, CC 0-119 capture, immediate apply, flushHostNotification, unlearn, banner & Esc cancel
+        {
+            const int childrenBefore = regEd->getNumChildComponents();
+            juce::PopupMenu m;
+            std::vector<float> mVals;
+            virusa::ui::buildParamContextMenu(proc->midiCc(), regEd->look(), "flt_cutoff1", m, mVals);
+            check(virusa::ui::applyParamContextMenuResult(*proc, "flt_cutoff1", {}, 6, mVals, &regPanel),
+                  "MIDI Learn: menu item 6 arms flt_cutoff1");
+            check(proc->midiCc().isLearning("flt_cutoff1"), "MIDI Learn: flt_cutoff1 is armed");
+            check(proc->midiCc().learningDisplayName().isNotEmpty() &&
+                  proc->midiCc().learningDisplayName() != "flt_cutoff1",
+                  "MIDI Learn: learningDisplayName() returns friendly name");
+            check(regEd->getNumChildComponents() == childrenBefore + 1,
+                  "MIDI Learn: attaches LearnBanner to AudioProcessorEditor");
+
+            // Armed menu shows Cancel MIDI Learn
+            juce::PopupMenu armedMenu;
+            virusa::ui::buildParamContextMenu(proc->midiCc(), regEd->look(), "flt_cutoff1", armedMenu, mVals);
+            juce::PopupMenu::MenuItemIterator itArmed(armedMenu);
+            std::vector<juce::String> armedLabels;
+            while (itArmed.next())
+                armedLabels.push_back(itArmed.getItem().text);
+            check(armedLabels.size() >= 2 && armedLabels[1] == "Cancel MIDI Learn",
+                  "MIDI Learn: armed context menu labels item 6 as Cancel MIDI Learn");
+
+            // CC 120, 121, 123, 124 must not hijack armed MIDI Learn
+            {
+                juce::AudioBuffer<float> buf(2, 128);
+                juce::MidiBuffer midi;
+                midi.addEvent(juce::MidiMessage::controllerEvent(1, 120, 0), 0);
+                midi.addEvent(juce::MidiMessage::controllerEvent(1, 121, 0), 16);
+                midi.addEvent(juce::MidiMessage::controllerEvent(1, 123, 0), 32);
+                midi.addEvent(juce::MidiMessage::controllerEvent(1, 124, 0), 48);
+                proc->processBlock(buf, midi);
+            }
+            check(proc->midiCc().isLearning("flt_cutoff1") && proc->midiCc().assignment("flt_cutoff1") == -1,
+                  "MIDI Learn: CC 120/121/123/124 ignored while armed");
+
+            // CC 74 captured through processBlock and immediately applied
+            {
+                juce::AudioBuffer<float> buf(2, 128);
+                juce::MidiBuffer midi;
+                midi.addEvent(juce::MidiMessage::controllerEvent(1, 74, 102), 8);
+                proc->processBlock(buf, midi);
+            }
+            check(!proc->midiCc().isLearning() && proc->midiCc().assignment("flt_cutoff1") == 74,
+                  "MIDI Learn: CC 74 captured onto flt_cutoff1 through processBlock");
+            check(juce::roundToInt(proc->midiCc().valueFor("flt_cutoff1")) == 102,
+                  "MIDI Learn: captured CC 74 immediately applies value 102");
+            check(proc->midiCc().flushHostNotification(),
+                  "MIDI Learn: flushHostNotification() fires once after capture");
+            check(!proc->midiCc().flushHostNotification(),
+                  "MIDI Learn: flushHostNotification() clears after flush");
+
+            // CC 32 can be learned without changing currentBank
+            const int bankBefore = proc->currentBank.load(std::memory_order_relaxed);
+            proc->midiCc().startLearn("flt_resonance", &regPanel);
+            {
+                juce::AudioBuffer<float> buf(2, 128);
+                juce::MidiBuffer midi;
+                midi.addEvent(juce::MidiMessage::controllerEvent(1, 32, 3), 8);
+                proc->processBlock(buf, midi);
+            }
+            check(!proc->midiCc().isLearning() && proc->midiCc().assignment("flt_resonance") == 32 &&
+                  proc->currentBank.load(std::memory_order_relaxed) == bankBefore,
+                  "MIDI Learn: CC 32 captured onto flt_resonance without switching bank");
+            (void)proc->midiCc().flushHostNotification();
+
+            // Unlearn via menu item 7 clears assignment and override
+            check(virusa::ui::applyParamContextMenuResult(*proc, "flt_cutoff1", {}, 7, mVals, &regPanel),
+                  "MIDI Learn: menu item 7 unlearns flt_cutoff1");
+            check(proc->midiCc().assignment("flt_cutoff1") == -1,
+                  "MIDI Learn: flt_cutoff1 unassigned after menu item 7");
+            proc->midiCc().assignCc("flt_resonance", -1);
+
+            // Esc cancels armed MIDI Learn on both editor and panel and dismisses LearnBanner
+            proc->midiCc().startLearn("flt_cutoff1", &regPanel);
+            check(regPanel.keyPressed(juce::KeyPress(juce::KeyPress::escapeKey)),
+                  "MIDI Learn: Esc on panel cancels armed learn");
+            check(!proc->midiCc().isLearning() && regEd->getNumChildComponents() == childrenBefore,
+                  "MIDI Learn: panel Esc cancels learn and dismisses LearnBanner");
+
+            proc->midiCc().startLearn("flt_cutoff1", &regPanel);
+            check(regEd->keyPressed(juce::KeyPress(juce::KeyPress::escapeKey)),
+                  "MIDI Learn: Esc on editor cancels armed learn");
+            check(!proc->midiCc().isLearning() && regEd->getNumChildComponents() == childrenBefore,
+                  "MIDI Learn: editor Esc cancels learn and dismisses LearnBanner");
+        }
 
         // TX81Z-c13: Right-click + 1px drag on top-bar button never fires onClick
         if (auto* syxBtn = findButtonByText(*regEd, "SYX")) {

@@ -35,7 +35,7 @@ inline constexpr std::array<QwertyKeyBinding, 25> kQwertyMap = {{
     { 'I', 72 },
 }};
 
-// Shared exact 3-item Right-click / Alt-click parameter menu builder (zero padlocks).
+// Shared Right-click / Alt-click parameter menu builder (zero padlocks).
 void buildParamContextMenu(MidiCcMapping& midiCc, VirusALook& look,
                            const juce::String& paramId,
                            juce::PopupMenu& outMenu,
@@ -45,7 +45,8 @@ bool applyParamContextMenuResult(OpenVirusAProcessor& proc,
                                  const juce::String& paramId,
                                  const juce::String& secondaryId,
                                  int sel,
-                                 const std::vector<float>& values);
+                                 const std::vector<float>& values,
+                                 juce::Component* anchor = nullptr);
 
 void showParamContextMenu(OpenVirusAProcessor& proc, VirusALook& look,
                           juce::Component& anchor, juce::Rectangle<int> screenArea,

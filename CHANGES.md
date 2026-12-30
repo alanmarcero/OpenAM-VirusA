@@ -1,5 +1,9 @@
 # OpenAM-VirusA changes
 
+## 1.0.11
+- Add top-level MIDI Learn and MIDI Unlearn items to every parameter right-click menu, an in-editor MIDI Learn status and confirmation banner (Esc or click to cancel), and friendly parameter names in the footer bar while learning.
+- Prioritize Esc to cancel active MIDI Learn before closing overlays or triggering panic, bypass Bank Select when CC 0 or CC 32 is consumed by MIDI Learn/mapping, and ignore Channel Mode Messages (CC 120-127) during MIDI Learn.
+
 ## 1.0.10
 - Removed firmware ROM files from the repository and release builds (bring your own Virus A OS 2.80 `.zip`, `.mid` pair, or 512 KB `.bin` ROM via `ROM`, drag-and-drop, or the `ROMs` folder).
 - Expanded LCD partial repaint and paint-clip margins to cover the full LCD backlight ambient spill.

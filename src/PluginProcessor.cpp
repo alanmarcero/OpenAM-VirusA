@@ -1642,8 +1642,6 @@ void OpenVirusAProcessor::dispatchMidiMessageLocked(const uint8_t* raw, int len,
     if (status == 0xB0u && len >= 3) {
         const int cc = static_cast<int>(raw[1] & 0x7Fu);
         const int val = static_cast<int>(raw[2] & 0x7Fu);
-        if (fromHost)
-            midiCc_.applyCc(cc, val);
         if (cc == 121) {
             applyMidiResetAllControllersLocked();
             pushMirrorMidiLocked(raw, static_cast<size_t>(len), 40);
@@ -1653,6 +1651,8 @@ void OpenVirusAProcessor::dispatchMidiMessageLocked(const uint8_t* raw, int len,
             applyChannelPanicLocked(ch, cc);
             return;
         }
+        if (fromHost && midiCc_.applyCc(cc, val))
+            return;
         if (cc == 1) {
             modWheel_ = static_cast<float>(val) / 127.0f;
             modWheelNow.store(modWheel_, std::memory_order_relaxed);

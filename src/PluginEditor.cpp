@@ -490,6 +490,14 @@ void OpenVirusAEditor::paint(juce::Graphics& g) {
     g.fillRect(footer);
     g.setColour(pal.barLine);
     g.fillRect(footer.getX(), footer.getY(), footer.getWidth(), 1);
+    if (proc_.midiCc().isLearning()) {
+        g.setColour(juce::Colour(0xFFFFB347u));
+        g.setFont(look_.fontSemi(11.5f, 0.04f));
+        g.drawText("MIDI LEARN: " + proc_.midiCc().learningDisplayName()
+                       + " - move any MIDI CC (Esc or click banner to cancel)",
+                   footer.reduced(10, 1).withTrimmedRight(80),
+                   juce::Justification::centredLeft, true);
+    }
     g.setColour(pal.btnText.withAlpha(0.8f));
     g.setFont(look_.fontMono(11.0f));
     g.drawText("v" JucePlugin_VersionString,
@@ -621,8 +629,10 @@ void OpenVirusAEditor::timerCallback() {
                               lastSnap_.unknownOps != snap.unknownOps);
     const uint32_t ccRev = proc_.midiCc().revision();
     const bool ccChanged = (ccRev != lastMidiCcRev_);
-    if (ccChanged)
+    if (ccChanged) {
         lastMidiCcRev_ = ccRev;
+        repaint(getLocalBounds().removeFromBottom(kFooterH));
+    }
     const bool multiPartsChanged = (lastSnap_.hasMultiParts != snap.hasMultiParts) ||
                                    (std::memcmp(lastSnap_.multiPartVol, snap.multiPartVol, sizeof(snap.multiPartVol)) != 0) ||
                                    (std::memcmp(lastSnap_.multiPartPan, snap.multiPartPan, sizeof(snap.multiPartPan)) != 0);
@@ -686,6 +696,10 @@ bool OpenVirusAEditor::keyPressed(const juce::KeyPress& key) {
     if (key == juce::KeyPress::escapeKey) {
         if (hasActiveModal())
             return false;
+        if (proc_.midiCc().isLearning()) {
+            proc_.midiCc().cancelLearn();
+            return true;
+        }
         if (browserOverlay_ != nullptr && browserOverlay_->isVisible()) {
             stopAutoAudition();
             panel_.releaseAllPerformanceInputs();

@@ -42,6 +42,12 @@ void buildParamContextMenu(MidiCcMapping& midiCc, VirusALook& look,
 
     midiCc.addLockMenuItem(outMenu, paramId, 1);
 
+    const bool learning = midiCc.isLearning(paramId);
+    const int assigned = midiCc.assignment(paramId);
+    outMenu.addItem(6, learning ? "Cancel MIDI Learn" : "MIDI Learn", true, learning);
+    if (assigned >= 0)
+        outMenu.addItem(7, "MIDI Unlearn (CC " + juce::String(assigned) + ")");
+
     juce::PopupMenu ccSub;
     ccSub.setLookAndFeel(&look);
     midiCc.addMenuItems(ccSub, paramId, 10000);
@@ -57,17 +63,34 @@ bool applyParamContextMenuResult(OpenVirusAProcessor& proc,
                                  const juce::String& paramId,
                                  const juce::String& secondaryId,
                                  int sel,
-                                 const std::vector<float>& values) {
+                                 const std::vector<float>& values,
+                                 juce::Component* anchor) {
     if (sel == 0)
         return false;
-    if (proc.midiCc().applyLockMenuItem(paramId, sel, 1))
+    auto& cc = proc.midiCc();
+    if (cc.applyLockMenuItem(paramId, sel, 1))
         return true;
-    if (proc.midiCc().applyMenuItem(paramId, sel, 10000))
+    if (sel == 6) {
+        if (cc.isLearning(paramId)) {
+            cc.cancelLearn();
+            return true;
+        }
+        cc.startLearn(paramId, anchor);
         return true;
-    if (!proc.midiCc().applyValueMenuItem(paramId, sel, values, 20000))
+    }
+    if (sel == 7) {
+        if (cc.assignment(paramId) != -1) {
+            cc.assignCc(paramId, -1);
+            proc.updateHostDisplay(juce::AudioProcessor::ChangeDetails{}.withNonParameterStateChanged(true));
+        }
+        return true;
+    }
+    if (cc.applyMenuItem(paramId, sel, 10000, anchor))
+        return true;
+    if (!cc.applyValueMenuItem(paramId, sel, values, 20000))
         return false;
     if (secondaryId.isNotEmpty())
-        (void)proc.midiCc().applyValueMenuItem(secondaryId, sel, values, 20000);
+        (void)cc.applyValueMenuItem(secondaryId, sel, values, 20000);
     proc.pushUndoSnapshot(paramId);
     return true;
 }
@@ -91,7 +114,7 @@ void showParamContextMenu(OpenVirusAProcessor& proc, VirusALook& look,
     menu.showMenuAsync(opts, [&proc, paramId, secondaryId, values = std::move(vals), safe](int sel) {
         if (safe == nullptr || sel == 0)
             return;
-        (void)applyParamContextMenuResult(proc, paramId, secondaryId, sel, values);
+        (void)applyParamContextMenuResult(proc, paramId, secondaryId, sel, values, safe.getComponent());
     });
 }
 
@@ -1531,6 +1554,10 @@ void VirusAPanel::releaseAllPerformanceInputs() {
 
 bool VirusAPanel::keyPressed(const juce::KeyPress& key) {
     if (key == juce::KeyPress::escapeKey) {
+        if (proc_.midiCc().isLearning()) {
+            proc_.midiCc().cancelLearn();
+            return true;
+        }
         releaseAllPerformanceInputs();
         proc_.uiPanic();
         return true;
